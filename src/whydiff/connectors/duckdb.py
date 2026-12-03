@@ -23,7 +23,12 @@ class DuckDBConnector:
         # URL (read_text('/etc/passwd'), read_csv('https://...')). Diffs read
         # only the database itself, so that is turned off, and locked so a query
         # cannot turn it back on. Parquet and CSV sources will need a narrower rule.
+        #
+        # The time zone has to be set here too, since the lock also stops SET.
+        # Timestamps with a time zone are converted to UTC explicitly, but a type
+        # compared as plain text (timetz, say) would print in the local zone.
         config: dict[str, str | bool | int | float | list[str]] = {
+            "TimeZone": "UTC",
             "enable_external_access": False,
             "lock_configuration": True,
         }
