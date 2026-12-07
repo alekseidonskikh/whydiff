@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from whydiff import __version__, defaults
 from whydiff.connectors import connect
 from whydiff.engine import diff_tables
-from whydiff.log import configure_logging, get_logger, redact
+from whydiff.log import configure_logging, get_logger, printable, redact
 from whydiff.normalize import NormalizationRules
 from whydiff.report import Status, render_text
 
@@ -194,7 +194,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 target.close()
     except Exception as exc:
         # drivers may echo the connection string, so passwords are hidden
-        print(f"whydiff: error: {redact(str(exc))}", file=sys.stderr)
+        print(f"whydiff: error: {printable(redact(str(exc)))}", file=sys.stderr)
         log.debug("traceback", exc_info=True)
         return 2
     print(result.model_dump_json(indent=2) if args.json else render_text(result))

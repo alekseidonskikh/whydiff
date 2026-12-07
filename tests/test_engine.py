@@ -81,6 +81,15 @@ def test_finds_each_kind_of_difference(backend: Any) -> None:
     assert "amount" in render_text(result)
 
 
+def test_text_report_escapes_names_from_the_database(backend: Any) -> None:
+    rows = random_rows(random.Random(7), 5)
+    odd = DDL.replace("name text", '"na\x1b[31mme" text')
+    a, b = make_table(backend, rows, odd), make_table(backend, rows)
+    report = render_text(diff_tables(backend, a, backend, b, ["id"]))
+    assert "only in source: na\\x1b[31mme" in report
+    assert "\x1b" not in report
+
+
 def test_null_vs_empty_string_is_a_change(backend: Any) -> None:
     a = make_table(backend, [(1, None, None, None, None)])
     b = make_table(backend, [(1, "", None, None, None)])
