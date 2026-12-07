@@ -11,6 +11,8 @@ import os
 import sys
 from collections.abc import Sequence
 
+from pydantic import ValidationError
+
 from whydiff import __version__, defaults
 from whydiff.connectors import connect
 from whydiff.engine import diff_tables
@@ -153,9 +155,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             trim_strings=args.trim,
             case_insensitive=args.ignore_case,
         )
+    except ValidationError as exc:
+        # the fields that can fail are named like their options, so the message names the flag
+        for err in exc.errors():
+            flag = "--" + str(err["loc"][0]).replace("_", "-")
+            print(f"whydiff: error: {flag}: {err['msg']}", file=sys.stderr)
+        return 2
+    try:
         options = {"statement_timeout": args.statement_timeout, "snapshot": not args.no_snapshot}
         source = connect(args.source, **options)
-        target = source if args.target == args.source else connect(args.target, **options)
+        try:
+            target = source if args.target == args.source else connect(args.target, **options)
+        except BaseException:
+            source.close()
+            raise
         try:
             result = diff_tables(
                 source,

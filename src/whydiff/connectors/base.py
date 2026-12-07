@@ -41,6 +41,28 @@ def run_query(conn: Connector, sql: str, label: str) -> Sequence[Sequence[Any]]:
     return rows
 
 
+def resolve_table(conn: Connector, table: TableRef, label: str = "table") -> TableRef:
+    """The table as the catalog spells it.
+
+    Names are given unquoted on the command line, so ``orders`` should find a
+    table created as ``"Orders"``. An exact match wins; otherwise the name must
+    match exactly one table ignoring case.
+    """
+    rows = run_query(conn, conn.dialect.tables_query(table), label)
+    found = sorted({(str(r[0]), str(r[1])) for r in rows})
+    schema = table.schema or conn.dialect.default_schema
+    if not found or (schema, table.name) in found:
+        return table  # not found is reported by get_columns
+    if len(found) > 1:
+        names = ", ".join(f"{s}.{n}" for s, n in found)
+        raise LookupError(
+            f"Table {table} matches several tables that differ only in case: {names}; "
+            "write the name with the exact case"
+        )
+    actual_schema, actual_name = found[0]
+    return TableRef(actual_schema if table.schema else None, actual_name)
+
+
 def get_columns(conn: Connector, table: TableRef, label: str = "columns") -> list[Column]:
     rows = run_query(conn, conn.dialect.columns_query(table), label)
     if not rows:

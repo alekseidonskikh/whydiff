@@ -89,6 +89,44 @@ def test_null_vs_empty_string_is_a_change(backend: Any) -> None:
     assert result.column_changes[0].column == "name"
 
 
+def test_table_name_case_is_resolved(backend: Any) -> None:
+    rows = random_rows(random.Random(6), 20)
+    plain = make_table(backend, rows)
+    mixed = unique_name("Mixed")
+    backend.execute(f'create table "{mixed}" as select * from {plain}')
+    result = diff_tables(backend, mixed.lower(), backend, plain.upper(), ["id"])
+    assert result.status is Status.IDENTICAL
+    assert result.source.endswith(f":{mixed}")
+
+
+def test_table_name_that_matches_several_tables(postgres: Any) -> None:
+    name = unique_name("Twin")
+    postgres.execute(f'create table "{name}" (id integer)')
+    postgres.execute(f'create table "{name.upper()}" (id integer)')
+    with pytest.raises(LookupError, match="differ only in case"):
+        diff_tables(postgres, name.lower(), postgres, name.lower(), ["id"])
+    exact = diff_tables(postgres, name, postgres, name.upper(), ["id"])
+    assert exact.status is Status.IDENTICAL
+
+
+INFINITE_DDL = "(id integer, d date, ts timestamp, tz timestamptz)"
+INFINITE = "(1, 'infinity', '-infinity', 'infinity'), (2, '2026-01-01', '2026-01-01 10:00', null)"
+
+
+def test_infinite_dates_are_not_null(backend: Any) -> None:
+    a, b, c = (make_table(backend, [], INFINITE_DDL) for _ in range(3))
+    backend.execute(f"insert into {a} values {INFINITE}")
+    backend.execute(f"insert into {b} values {INFINITE}")
+    nulls = "(1, null, null, null), (2, '2026-01-01', '2026-01-01 10:00', null)"
+    backend.execute(f"insert into {c} values {nulls}")
+    assert diff_tables(backend, a, backend, b, ["id"]).status is Status.IDENTICAL
+    result = diff_tables(backend, a, backend, c, ["id"])
+    assert result.changed == 1
+    sample = result.samples[0]
+    assert sample.source == {"id": "1", "d": "infinity", "ts": "-infinity", "tz": "infinity"}
+    assert sample.changed_columns == ["d", "ts", "tz"]
+
+
 def test_timestamp_precision_rule(backend: Any) -> None:
     ts = dt.datetime(2026, 5, 1, 12, 0, 0, 123456)
     a = make_table(backend, [(1, "x", None, ts, True)])

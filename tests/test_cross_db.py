@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from test_engine import DDL, Row, make_table, random_rows
+from test_engine import DDL, INFINITE, INFINITE_DDL, Row, make_table, random_rows
 from test_sql_parity import create_typed_table
 from whydiff import NormalizationRules, Status, diff_tables
 from whydiff.connectors import get_columns
@@ -79,3 +79,10 @@ def test_types_are_harmonized_across_databases(postgres: Any, duckdb_backend: An
     result = diff_tables(postgres, a, duckdb_backend, b, ["id"])
     assert result.status is Status.IDENTICAL
     assert [m.column for m in result.schema_diff.type_mismatches] == ["amount"]
+
+
+def test_infinite_dates_match_across_databases(postgres: Any, duckdb_backend: Any) -> None:
+    a, b = make_table(postgres, [], INFINITE_DDL), make_table(duckdb_backend, [], INFINITE_DDL)
+    postgres.execute(f"insert into {a} values {INFINITE}")
+    duckdb_backend.execute(f"insert into {b} values {INFINITE}")
+    assert diff_tables(postgres, a, duckdb_backend, b, ["id"]).status is Status.IDENTICAL

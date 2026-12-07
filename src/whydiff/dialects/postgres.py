@@ -88,11 +88,12 @@ class PostgresDialect(Dialect):
         if family is TypeFamily.BOOLEAN:
             return f"(case when {expr} then '1' when not {expr} then '0' end)"
         if family is TypeFamily.DATE:
-            return f"to_char({expr}, 'YYYY-MM-DD')"
+            return self.finite_sql(expr, f"to_char({expr}, 'YYYY-MM-DD')")
         if family is TypeFamily.TIMESTAMP:
-            return self._timestamp(expr, rules.timestamp_precision)
+            return self.finite_sql(expr, self._timestamp(expr, rules.timestamp_precision))
         if family is TypeFamily.TIMESTAMPTZ:
-            return self._timestamp(f"({expr}) at time zone 'UTC'", rules.timestamp_precision)
+            utc = self._timestamp(f"({expr}) at time zone 'UTC'", rules.timestamp_precision)
+            return self.finite_sql(expr, utc)
         text = f"({expr})::text"
         if family is TypeFamily.TEXT:
             if rules.trim_strings:

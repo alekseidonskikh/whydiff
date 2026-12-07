@@ -78,11 +78,12 @@ class DuckDBDialect(Dialect):
         if family is TypeFamily.BOOLEAN:
             return f"(case when {expr} then '1' when not {expr} then '0' end)"
         if family is TypeFamily.DATE:
-            return f"strftime({expr}, '%Y-%m-%d')"
+            return self.finite_sql(expr, f"strftime({expr}, '%Y-%m-%d')")
         if family is TypeFamily.TIMESTAMP:
-            return self._timestamp(expr, rules.timestamp_precision)
+            return self.finite_sql(expr, self._timestamp(expr, rules.timestamp_precision))
         if family is TypeFamily.TIMESTAMPTZ:
-            return self._timestamp(f"timezone('UTC', {expr})", rules.timestamp_precision)
+            utc = self._timestamp(f"timezone('UTC', {expr})", rules.timestamp_precision)
+            return self.finite_sql(expr, utc)
         text = f"cast({expr} as varchar)"
         if family is TypeFamily.TEXT:
             if rules.trim_strings:

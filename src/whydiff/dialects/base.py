@@ -98,6 +98,15 @@ class Dialect(ABC):
 
     # -- introspection ------------------------------------------------------
 
+    def tables_query(self, table: TableRef) -> str:
+        """Tables and views whose schema and name match ``table`` ignoring case."""
+        schema = table.schema or self.default_schema
+        return (
+            "select table_schema, table_name from information_schema.tables "
+            f"where lower(table_schema) = lower({self.literal(schema)}) "
+            f"and lower(table_name) = lower({self.literal(table.name)})"
+        )
+
     def columns_query(self, table: TableRef) -> str:
         schema = table.schema or self.default_schema
         return (
@@ -209,6 +218,16 @@ class Dialect(ABC):
     @abstractmethod
     def decimal_text_sql(self, expr: str, scale: int | None) -> str:
         """Plain decimal text of a number, rounded half-up to ``scale`` if given."""
+
+    def finite_sql(self, expr: str, normalized: str) -> str:
+        """``normalized`` for finite dates and timestamps, 'infinity' or '-infinity' otherwise.
+
+        Postgres to_char() returns NULL for an infinite value, which would hash
+        it the same as a real NULL. Both databases print infinity this way.
+        """
+        return (
+            f"(case when isfinite({expr}) then {normalized} else {self.cast_sql(expr, 'text')} end)"
+        )
 
     def timestamp_width(self, precision: int) -> int:
         """Characters of ``YYYY-MM-DDTHH:MI:SS.ffffff`` kept for ``precision`` digits."""

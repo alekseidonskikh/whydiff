@@ -21,6 +21,7 @@ from whydiff.log import configure_logging, get_logger, redact, shorten_sql
         ("greenplum://u:p%40ss@h/x?sslmode=require", "greenplum://u:***@h/x?sslmode=require"),
         ("host=db password=s3cr3t user=bob", "host=db password=*** user=bob"),
         ("host=db password='a b c' user=bob", "host=db password=*** user=bob"),
+        ("postgresql://db/x?sslpassword=k3y&sslmode=require", "postgresql://db/x?sslpassword=***"),
         ("duckdb:///tmp/x.duckdb", "duckdb:///tmp/x.duckdb"),
     ],
 )
@@ -87,3 +88,12 @@ def test_cli_errors_hide_passwords(capsys: pytest.CaptureFixture[str]) -> None:
     err = capsys.readouterr().err
     assert code == 2
     assert "s3cr3t" not in err and "Unsupported" in err
+
+
+def test_cli_names_the_flag_of_a_bad_value(capsys: pytest.CaptureFixture[str]) -> None:
+    args = ["diff", "duckdb://", "t", "duckdb://", "t", "-k", "id", "--timestamp-precision", "9"]
+    code = main(args)
+    err = capsys.readouterr().err
+    assert code == 2
+    assert err.startswith("whydiff: error: --timestamp-precision: ")
+    assert "pydantic" not in err
