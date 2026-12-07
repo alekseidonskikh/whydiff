@@ -40,7 +40,8 @@ class PostgresConnector:
     fetched later all see the same data even if the table changes meanwhile.
     The transaction stays open until ``close``; on a busy primary that holds
     back vacuum for the duration of the diff, which is what ``snapshot=False``
-    is for.
+    is for. Without the snapshot each query runs in its own READ ONLY
+    transaction, committed right after it.
     """
 
     def __init__(
@@ -57,27 +58,38 @@ class PostgresConnector:
         # name the session so a DBA can tell these queries apart, unless the DSN does
         if "application_name" not in conninfo_to_dict(dsn):
             dsn = make_conninfo(dsn, application_name=APPLICATION_NAME)
-        self._conn = psycopg.connect(dsn, autocommit=not snapshot)
+        # Never autocommit: READ ONLY is then a property of every transaction,
+        # which a filter cannot undo. A session default could be, since
+        # set_config() is an expression; a later query would then be writable.
+        self._conn = psycopg.connect(dsn, autocommit=False)
+        self._snapshot = snapshot
         try:
+            self._conn.read_only = True
             if snapshot:
                 self._conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
-                self._conn.read_only = True
             self._set_up(statement_timeout)
         except BaseException:
             self._conn.close()
             raise
 
     def _run(self, sql: str) -> Sequence[Sequence[Any]]:
-        with self._conn.cursor() as cur:
-            cur.execute(sql.encode(self._conn.info.encoding))
-            rows: Sequence[Sequence[Any]] = cur.fetchall() if cur.description else []
-            return rows
+        try:
+            with self._conn.cursor() as cur:
+                cur.execute(sql.encode(self._conn.info.encoding))
+                rows: Sequence[Sequence[Any]] = cur.fetchall() if cur.description else []
+        except BaseException:
+            if not self._snapshot:
+                self._conn.rollback()
+            raise
+        if not self._snapshot:
+            self._conn.commit()
+        return rows
 
     def _set_up(self, statement_timeout: float | None) -> None:
-        # In autocommit mode the transaction flag above does nothing, so the
-        # session default is set as well. It guards against mistakes, not against
-        # a crafted ``where``: raw SQL can change it back. For untrusted input,
-        # connect with a read-only role.
+        # Every transaction is READ ONLY already; the session default also covers
+        # anything run on this connection outside whydiff. Neither stops a filter
+        # from reading other tables, so for untrusted input connect with a role
+        # that can read only the tables being compared.
         self._run("set default_transaction_read_only = on")
         for name, value in SESSION_SETTINGS:
             self._run(f"set {name} = '{value}'")
@@ -126,6 +138,10 @@ class PostgresConnector:
         # by the dialect, with identifiers quoted and literals escaped, so they
         # are passed as bytes in the connection's encoding.
         return self._run(sql)
+
+    def cancel(self) -> None:
+        """Stop the query running on this connection, from another thread."""
+        self._conn.cancel()
 
     def close(self) -> None:
         # an open snapshot transaction is rolled back: nothing was written anyway

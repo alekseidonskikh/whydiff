@@ -60,5 +60,9 @@ class DuckDBConnector:
         result: Sequence[Sequence[Any]] = self._conn.execute(sql).fetchall()
         return result
 
+    def cancel(self) -> None:
+        """Stop the query running on this connection, from another thread."""
+        self._conn.interrupt()
+
     def close(self) -> None:
         self._conn.close()

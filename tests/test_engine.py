@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import random
+import threading
 from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
@@ -10,7 +11,7 @@ import pytest
 
 from backends import unique_name
 from whydiff import NormalizationRules, Status, diff_tables, render_text
-from whydiff.engine.diff import _diagnosis_family, _match_columns, _Pair
+from whydiff.engine.diff import _both, _diagnosis_family, _match_columns, _Pair
 from whydiff.model import Column, TypeFamily
 
 Row = tuple[int, str | None, Decimal | None, dt.datetime | None, bool | None]
@@ -51,6 +52,30 @@ def random_rows(rng: random.Random, n: int) -> list[Row]:
         )
         for i in range(n)
     ]
+
+
+class _Stuck:
+    """A connector whose query runs until cancel() is called."""
+
+    def __init__(self) -> None:
+        self.cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+
+    def wait(self) -> None:
+        assert self.cancelled.wait(timeout=10), "never cancelled"
+
+
+def test_a_failing_side_cancels_the_other() -> None:
+    stuck = _Stuck()
+
+    def fail() -> None:
+        raise RuntimeError("source query failed")
+
+    with pytest.raises(RuntimeError, match="source query failed"):
+        _both(True, fail, stuck.wait, [stuck])
+    assert stuck.cancelled.is_set()
 
 
 def test_identical_tables(backend: Any) -> None:
