@@ -256,6 +256,17 @@ def test_bisection_skipped_when_download_is_cheap(backend: Any) -> None:
     assert result.changed == 1
 
 
+def test_bisection_stops_when_splits_do_not_isolate(backend: Any) -> None:
+    rows = random_rows(random.Random(8), 2000)
+    changed = [(r[0], "changed", *r[2:]) for r in rows]
+    a, b = make_table(backend, rows), make_table(backend, changed)
+    options: dict[str, Any] = {"bucket_size": 1000, "leaf_size": 4, "bisection_threshold": 0}
+    result = diff_tables(backend, a, backend, b, ["id"], **options)
+    assert result.changed == 2000
+    # every child of the first split differs, so a second scan would not help
+    assert result.buckets.bisection_levels == 1
+
+
 @pytest.mark.parametrize("seed", range(5))
 @pytest.mark.parametrize("bisect", [False, True], ids=["plain", "bisect"])
 def test_random_mutations_are_found_exactly(backend: Any, seed: int, bisect: bool) -> None:

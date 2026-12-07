@@ -381,6 +381,7 @@ def diff_tables(
     # 4. bisection
     leaves: list[_Segment] = []
     current, modulus, levels = first, buckets, 0
+    isolating = True  # did the last split leave most children equal?
     while current:
         large = [seg for seg in current if seg.size > leaf_size]
         leaves.extend(seg for seg in current if seg.size <= leaf_size)
@@ -392,6 +393,8 @@ def diff_tables(
             if levels >= max_bisection_levels
             else "hash space exhausted"
             if modulus * bisection_factor > HASH_SPACE
+            else "most children of the last split still differ"
+            if not isolating
             else f"{large_rows:,} rows to fetch, not above threshold {bisection_threshold:,}"
             if large_rows <= bisection_threshold
             else None
@@ -412,6 +415,8 @@ def diff_tables(
             ),
         )
         levels += 1
+        children = len(large) * bisection_factor
+        isolating = len(current) <= children * defaults.BISECTION_MAX_DIFFERING_SHARE
         log.info(
             "bisection level %d: %s segments split into %s, %s differ (%s rows)",
             levels,
