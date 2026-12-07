@@ -37,6 +37,8 @@ class DuckDBConnector:
             self._conn.execute("install icu")
             self._conn.execute("load icu")
         except duckdb_error as exc:
+            # a timestamptz column then fails with this reason instead of a missing function
+            self.dialect.icu_error = str(exc)
             log.warning(
                 "could not load the DuckDB icu extension (%s); columns with a time zone "
                 "cannot be compared",

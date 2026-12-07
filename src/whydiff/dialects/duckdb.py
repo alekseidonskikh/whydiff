@@ -24,6 +24,11 @@ class DuckDBDialect(Dialect):
     name = "duckdb"
     default_schema = "main"
 
+    def __init__(self) -> None:
+        # Set by the connector when the icu extension, which has the time zone
+        # functions, could not be loaded.
+        self.icu_error: str | None = None
+
     def classify(self, data_type: str) -> TypeFamily:
         t = data_type.lower()
         if t in _INTEGER:
@@ -82,6 +87,11 @@ class DuckDBDialect(Dialect):
         if family is TypeFamily.TIMESTAMP:
             return self.finite_sql(expr, self._timestamp(expr, rules.timestamp_precision))
         if family is TypeFamily.TIMESTAMPTZ:
+            if self.icu_error is not None:
+                raise ValueError(
+                    f"column {column.name} has a time zone, and DuckDB needs the icu extension "
+                    f"to compare it, which could not be loaded: {self.icu_error}"
+                )
             utc = self._timestamp(f"timezone('UTC', {expr})", rules.timestamp_precision)
             return self.finite_sql(expr, utc)
         text = f"cast({expr} as varchar)"

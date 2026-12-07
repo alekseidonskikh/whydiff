@@ -31,6 +31,11 @@ BISECTION_THRESHOLD = 10_000
 #: Bisection levels at most; each level is one more scan per side.
 MAX_BISECTION_LEVELS = 4
 
+#: Stop bisecting when more than this share of the new children still differ:
+#: differences are spread over most rows, so another scan would not cut the
+#: download much.
+BISECTION_MAX_DIFFERING_SHARE = 0.5
+
 # -- output ---------------------------------------------------------------------
 
 #: Rows downloaded per side at most; beyond this the result is ``truncated``.

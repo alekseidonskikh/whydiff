@@ -66,7 +66,7 @@ The exit code is 0 if the tables are identical, 1 if they differ and 2 on an
 error, so it works as a CI check. The report goes to stdout, logs and errors to
 stderr. Passwords in connection strings are masked in both.
 
-Some things to keep in mind when the data is sensitive:
+Some things to keep in mind on a production database:
 
 - The report shows example rows with their values, and a diagnosis can quote a
   value. `--samples 0` drops the examples, for instance in CI logs that other
@@ -76,6 +76,10 @@ Some things to keep in mind when the data is sensitive:
   that can read just the tables being compared.
 - Over a network, add `sslmode=require` to a Postgres URI. whydiff warns when
   a connection to another host is not encrypted.
+- On Postgres all queries of one diff run in one read-only snapshot, so the
+  numbers agree with each other. The transaction stays open until the diff
+  ends and holds back vacuum meanwhile. On a busy primary use `--no-snapshot`
+  or `--statement-timeout`, or diff a replica.
 
 From Python:
 
