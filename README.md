@@ -66,6 +66,17 @@ The exit code is 0 if the tables are identical, 1 if they differ and 2 on an
 error, so it works as a CI check. The report goes to stdout, logs and errors to
 stderr. Passwords in connection strings are masked in both.
 
+Some things to keep in mind when the data is sensitive:
+
+- The report shows example rows with their values, and a diagnosis can quote a
+  value. `--samples 0` drops the examples, for instance in CI logs that other
+  people can read.
+- Connections are read-only, but `--where` goes into the queries as SQL and
+  can read other tables. Pass only filters you trust, or connect with a role
+  that can read just the tables being compared.
+- Over a network, add `sslmode=require` to a Postgres URI. whydiff warns when
+  a connection to another host is not encrypted.
+
 From Python:
 
 ```python

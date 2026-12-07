@@ -94,6 +94,16 @@ class PostgresConnector:
         if statement_timeout is not None:
             self._run(f"set statement_timeout = {max(1, round(statement_timeout * 1000))}")
 
+        # libpq's default sslmode=prefer falls back to plain text without a word
+        host = self._conn.info.host
+        local = host.startswith("/") or host in ("localhost", "127.0.0.1", "::1")
+        if not local and not self._conn.pgconn.ssl_in_use:
+            log.warning(
+                "connection to %s is not encrypted, so the password and the rows go over the "
+                "network as plain text; add sslmode=require to the URI to insist on TLS",
+                host,
+            )
+
         encoding = str(self._run("show server_encoding")[0][0])
         if encoding.upper() == "SQL_ASCII":
             log.warning(

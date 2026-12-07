@@ -10,7 +10,7 @@ import pytest
 from test_engine import make_table, random_rows
 from whydiff import diff_tables
 from whydiff.cli import main
-from whydiff.log import configure_logging, get_logger, redact, shorten_sql
+from whydiff.log import configure_logging, get_logger, printable, redact, shorten_sql
 
 
 @pytest.mark.parametrize(
@@ -22,6 +22,7 @@ from whydiff.log import configure_logging, get_logger, redact, shorten_sql
         ("host=db password=s3cr3t user=bob", "host=db password=*** user=bob"),
         ("host=db password='a b c' user=bob", "host=db password=*** user=bob"),
         ("postgresql://db/x?sslpassword=k3y&sslmode=require", "postgresql://db/x?sslpassword=***"),
+        ("postgresql://bob:p@ss@db/x failed", "postgresql://bob:***@db/x failed"),
         ("duckdb:///tmp/x.duckdb", "duckdb:///tmp/x.duckdb"),
     ],
 )
@@ -97,3 +98,22 @@ def test_cli_names_the_flag_of_a_bad_value(capsys: pytest.CaptureFixture[str]) -
     assert code == 2
     assert err.startswith("whydiff: error: --timestamp-precision: ")
     assert "pydantic" not in err
+
+
+def test_printable_escapes_terminal_controls() -> None:
+    assert printable("plain Жук") == "plain Жук"
+    assert printable("a\x1b[31mb") == "a\\x1b[31mb"
+    assert printable("evil\u202ename") == "evil\\u202ename"
+    assert printable("two\nlines") == "two\nlines"
+
+
+def test_log_records_hide_passwords_in_tracebacks() -> None:
+    stream = io.StringIO()
+    configure_logging(2, stream=stream)
+    try:
+        raise RuntimeError("could not connect to postgresql://bob:s3cr3t@db/x")
+    except RuntimeError:
+        get_logger("cli").debug("traceback\x1b[2J", exc_info=True)
+    out = stream.getvalue()
+    assert "s3cr3t" not in out and "bob:***@db" in out
+    assert "\x1b" not in out

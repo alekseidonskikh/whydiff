@@ -21,7 +21,11 @@ from typing import TextIO
 
 from whydiff.constants import LOGGER_NAME, SQL_LOG_LIMIT
 
-_URI_PASSWORD = re.compile(r"(?P<head>[a-z][a-z0-9+.-]*://[^:/@\s]*:)[^@\s]*(?P<tail>@)", re.I)
+# The password runs to the last @ of the URI: an unescaped @ in the password is
+# an error, but the message that reports it should not show the rest of it.
+_URI_PASSWORD = re.compile(
+    r"(?P<head>[a-z][a-z0-9+.-]*://[^:/@\s]*:)\S*(?P<tail>@)(?=[^@\s]*(?:\s|$))", re.I
+)
 # sslpassword is the passphrase of the client key
 _DSN_PASSWORD = re.compile(r"(?P<head>\b(?:ssl)?password\s*=\s*)('[^']*'|\S+)", re.I)
 
@@ -35,6 +39,25 @@ def redact(text: str) -> str:
     """Hide passwords in connection URIs and ``password=...`` DSN parts."""
     text = _URI_PASSWORD.sub(r"\g<head>***\g<tail>", text)
     return _DSN_PASSWORD.sub(r"\g<head>***", text)
+
+
+def printable(text: str) -> str:
+    """Escape characters that a terminal would act on instead of showing.
+
+    Names and messages can come from the database, and an escape sequence in a
+    column name should not recolor or rewrite the terminal. Values in reports
+    are already quoted with repr(), which escapes the same characters.
+    """
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() or c in "\n\t" else repr(c)[1:-1] for c in text)
+
+
+class _SafeFormatter(logging.Formatter):
+    """Hides passwords and escapes control characters in the whole record, traceback included."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return printable(redact(super().format(record)))
 
 
 def shorten_sql(sql: str, limit: int = SQL_LOG_LIMIT) -> str:
@@ -57,7 +80,7 @@ def configure_logging(verbosity: int = 0, *, stream: TextIO | None = None) -> No
     )
     handler = logging.StreamHandler(stream or sys.stderr)
     handler.setFormatter(
-        logging.Formatter("%(asctime)s.%(msecs)03d %(levelname)-5s %(message)s", "%H:%M:%S")
+        _SafeFormatter("%(asctime)s.%(msecs)03d %(levelname)-5s %(message)s", "%H:%M:%S")
     )
     logger = get_logger()
     logger.handlers[:] = [handler]

@@ -4,6 +4,7 @@
 #   docker compose --profile clickhouse up -d # + ClickHouse (for v0.2)
 #
 # Python runs on the host through uv; only the databases live here.
+# Ports listen on 127.0.0.1 only: the passwords are known to everyone.
 
 name: whydiff
 
@@ -15,7 +16,7 @@ services:
       POSTGRES_PASSWORD: whydiff
       POSTGRES_DB: whydiff
     ports:
-      - "${WHYDIFF_PG_PORT:-5433}:5432"
+      - "127.0.0.1:${WHYDIFF_PG_PORT:-5433}:5432"
     volumes:
       - pg-data:/var/lib/postgresql/data
       # runs once, on the first start with an empty volume
@@ -36,8 +37,8 @@ services:
       CLICKHOUSE_DB: whydiff
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     ports:
-      - "${WHYDIFF_CH_HTTP_PORT:-18123}:8123"
-      - "${WHYDIFF_CH_NATIVE_PORT:-19000}:9000"
+      - "127.0.0.1:${WHYDIFF_CH_HTTP_PORT:-18123}:8123"
+      - "127.0.0.1:${WHYDIFF_CH_NATIVE_PORT:-19000}:9000"
     volumes:
       - ch-data:/var/lib/clickhouse
     ulimits:

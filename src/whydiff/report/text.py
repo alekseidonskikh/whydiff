@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from whydiff.log import printable
 from whydiff.report.models import DiffResult, RowSample, Status
 
 
@@ -95,4 +96,5 @@ def render_text(result: DiffResult) -> str:
     add("")
     verdict = "IDENTICAL" if result.status is Status.IDENTICAL else "DIFFERENT"
     add(f"{verdict} in {result.elapsed_seconds:.2f}s")
-    return "\n".join(lines)
+    # names of tables and columns come from the database and are not quoted
+    return "\n".join(printable(line) for line in lines)
