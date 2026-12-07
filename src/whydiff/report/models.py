@@ -76,6 +76,9 @@ class DiffResult(BaseModel):
     target: str
     key: list[str]
     where: str | None = None
+    target_where: str | None = Field(
+        default=None, description="Filter for the target table, if it differs from where."
+    )
     rules: NormalizationRules
     schema_diff: SchemaDiff
     counts: RowCounts

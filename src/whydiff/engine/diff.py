@@ -26,7 +26,7 @@ from functools import partial
 from typing import Any, TypeVar
 
 from whydiff import defaults
-from whydiff.connectors.base import Connector, get_columns, run_query
+from whydiff.connectors.base import Connector, get_columns, resolve_table, run_query
 from whydiff.constants import CHECKSUM_MODULUS, HASH_SPACE, IDS_PER_QUERY, MAX_BUCKETS
 from whydiff.diagnose import Affected, diagnose
 from whydiff.dialects.base import check_filter
@@ -269,9 +269,21 @@ def diff_tables(
         raise ValueError("At least one key column is required")
     if bisection_factor < 2:
         raise ValueError("bisection_factor must be at least 2")
-    if bucket_size < 1:
-        raise ValueError("bucket_size must be at least 1")
+    for name, value, least in (
+        ("bucket_size", bucket_size, 1),
+        ("leaf_size", leaf_size, 1),
+        ("max_rows", max_rows, 1),
+        ("max_bisection_levels", max_bisection_levels, 0),
+        ("sample_limit", sample_limit, 0),
+    ):
+        if value < least:
+            raise ValueError(f"{name} must be at least {least}")
     parallel = source is not target
+    src_ref, tgt_ref = _both(
+        parallel,
+        partial(resolve_table, source, src_ref, "source table"),
+        partial(resolve_table, target, tgt_ref, "target table"),
+    )
     log.info(
         "diff %s:%s -> %s:%s, key %s",
         source.dialect.name,
@@ -440,6 +452,7 @@ def diff_tables(
         target=f"{td.name}:{tgt_ref}",
         key=[p.name for p in keys],
         where=where,
+        target_where=target_where,
         rules=rules,
         schema_diff=schema,
         counts=RowCounts(source=n_src, target=n_tgt),

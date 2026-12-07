@@ -25,6 +25,8 @@ def render_text(result: DiffResult) -> str:
     add(f"key      {', '.join(result.key)}")
     if result.where:
         add(f"where    {result.where}")
+    if result.target_where is not None:
+        add(f"target   where {result.target_where}")
     add("")
 
     s = result.schema_diff

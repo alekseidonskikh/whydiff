@@ -22,7 +22,8 @@ from typing import TextIO
 from whydiff.constants import LOGGER_NAME, SQL_LOG_LIMIT
 
 _URI_PASSWORD = re.compile(r"(?P<head>[a-z][a-z0-9+.-]*://[^:/@\s]*:)[^@\s]*(?P<tail>@)", re.I)
-_DSN_PASSWORD = re.compile(r"(?P<head>\bpassword\s*=\s*)('[^']*'|\S+)", re.I)
+# sslpassword is the passphrase of the client key
+_DSN_PASSWORD = re.compile(r"(?P<head>\b(?:ssl)?password\s*=\s*)('[^']*'|\S+)", re.I)
 
 
 def get_logger(name: str | None = None) -> logging.Logger:

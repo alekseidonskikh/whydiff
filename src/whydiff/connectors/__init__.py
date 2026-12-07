@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from whydiff.connectors.base import Connector, get_columns, run_query
+from whydiff.connectors.base import Connector, get_columns, resolve_table, run_query
 from whydiff.log import get_logger, redact
 
 log = get_logger("connect")
@@ -46,4 +46,11 @@ def connect(
     return conn
 
 
-__all__ = ["SUPPORTED_SCHEMES", "Connector", "connect", "get_columns", "run_query"]
+__all__ = [
+    "SUPPORTED_SCHEMES",
+    "Connector",
+    "connect",
+    "get_columns",
+    "resolve_table",
+    "run_query",
+]
