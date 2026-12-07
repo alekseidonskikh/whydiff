@@ -45,6 +45,22 @@ def test_postgres_connector_is_read_only() -> None:
     assert exists[0][0] == 0
 
 
+@pytest.mark.skipif(not PG_URI, reason="set WHYDIFF_TEST_PG_URI to run Postgres connector tests")
+@pytest.mark.parametrize("snapshot", [True, False], ids=["snapshot", "no-snapshot"])
+def test_a_filter_cannot_make_later_queries_writable(snapshot: bool) -> None:
+    assert PG_URI
+    conn = connect(PG_URI, snapshot=snapshot)
+    try:
+        # set_config() is an expression, so it fits in a --where filter
+        conn.execute("select set_config('default_transaction_read_only', 'off', false)")
+        with pytest.raises(Exception, match="read-only transaction"):
+            conn.execute("select lo_from_bytea(0, 'x')")
+        if not snapshot:  # the failed transaction was rolled back, the next one works
+            assert conn.execute("select 1")[0][0] == 1
+    finally:
+        conn.close()
+
+
 def test_unknown_scheme() -> None:
     with pytest.raises(ValueError, match=r"Unsupported.*duckdb://"):
         connect("oracle://x")

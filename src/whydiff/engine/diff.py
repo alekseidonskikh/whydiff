@@ -151,12 +151,33 @@ def _match_columns(
     return pairs, schema
 
 
-def _both(parallel: bool, left: Any, right: Any) -> tuple[Any, Any]:
+def _cancel(*conns: object) -> None:
+    """Stop running queries; connectors without ``cancel()`` are left to finish."""
+    for conn in conns:
+        cancel = getattr(conn, "cancel", None)
+        if cancel is not None:
+            try:
+                cancel()
+            except Exception:
+                log.debug("cancel failed", exc_info=True)
+
+
+def _both(parallel: bool, left: Any, right: Any, conns: Sequence[object] = ()) -> tuple[Any, Any]:
+    """Run two queries, one per side, at the same time when the sides differ.
+
+    If one fails, or Ctrl+C arrives while waiting, the other query is cancelled:
+    leaving the pool waits for its threads, which would otherwise mean waiting
+    for a long scan to finish.
+    """
     if not parallel:
         return left(), right()
     with ThreadPoolExecutor(max_workers=2) as pool:
         a, b = pool.submit(left), pool.submit(right)
-        return a.result(), b.result()
+        try:
+            return a.result(), b.result()
+        except BaseException:
+            _cancel(*conns)
+            raise
 
 
 def _chunks(items: Sequence[T], size: int) -> Iterable[Sequence[T]]:
@@ -279,10 +300,12 @@ def diff_tables(
         if value < least:
             raise ValueError(f"{name} must be at least {least}")
     parallel = source is not target
+    conns = (source, target)
     src_ref, tgt_ref = _both(
         parallel,
         partial(resolve_table, source, src_ref, "source table"),
         partial(resolve_table, target, tgt_ref, "target table"),
+        conns,
     )
     log.info(
         "diff %s:%s -> %s:%s, key %s",
@@ -299,6 +322,7 @@ def diff_tables(
         parallel,
         lambda: get_columns(source, src_ref, "source columns"),
         lambda: get_columns(target, tgt_ref, "target columns"),
+        conns,
     )
     key_lower = [k.lower() for k in key]
     excluded = {e.lower() for e in exclude}
@@ -358,6 +382,7 @@ def diff_tables(
         parallel,
         lambda: int(run_query(source, sd.count_query(src_ref, where), "source count")[0][0]),
         lambda: int(run_query(target, td.count_query(tgt_ref, tgt_where), "target count")[0][0]),
+        conns,
     )
     buckets = max(1, min(MAX_BUCKETS, math.ceil(max(n_src, n_tgt) / bucket_size)))
     log.info("rows: %s in source, %s in target", f"{n_src:,}", f"{n_tgt:,}")
@@ -369,6 +394,7 @@ def diff_tables(
             parallel,
             lambda: src.checksums(rules, buckets, None),
             lambda: tgt.checksums(rules, buckets, None),
+            conns,
         ),
     )
     log.info(
@@ -412,6 +438,7 @@ def diff_tables(
                 parallel,
                 partial(src.checksums, rules, modulus, parent),
                 partial(tgt.checksums, rules, modulus, parent),
+                conns,
             ),
         )
         levels += 1
@@ -442,7 +469,7 @@ def diff_tables(
             f"{len(leaves):,}",
         )
     rows_src, rows_tgt = _both(
-        parallel, lambda: src.rows(rules, selected), lambda: tgt.rows(rules, selected)
+        parallel, lambda: src.rows(rules, selected), lambda: tgt.rows(rules, selected), conns
     )
     if selected:
         log.info(

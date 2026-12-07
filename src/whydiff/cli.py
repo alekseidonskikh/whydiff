@@ -1,6 +1,6 @@
 """Command line: ``whydiff diff SOURCE TABLE TARGET TABLE --key id``.
 
-Exit codes: 0 identical, 1 different, 2 error.
+Exit codes: 0 identical, 1 different, 2 error, 130 interrupted with Ctrl+C.
 The report goes to stdout; logs (``-v``, ``-vv``) and errors go to stderr.
 """
 
@@ -192,6 +192,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             source.close()
             if target is not source:
                 target.close()
+    except KeyboardInterrupt:
+        # running queries were cancelled and the connections closed on the way out
+        print("whydiff: interrupted", file=sys.stderr)
+        return 130
     except Exception as exc:
         # drivers may echo the connection string, so passwords are hidden
         print(f"whydiff: error: {printable(redact(str(exc)))}", file=sys.stderr)
