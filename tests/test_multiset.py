@@ -100,7 +100,8 @@ def test_extra_copies_are_not_removed_or_added() -> None:
     assert [(s.source_count, s.target_count) for s in result.samples] == [(2, 1), (1, 3)]
     assert all(s.kind == "duplicated" for s in result.samples)
     assert {d.kind for d in result.diagnoses} == {"duplicate_keys", "duplicate_rows"}
-    assert "copies: 2 -> 1" in render_text(result)
+    assert "copies: 2 -> 1 (1 extra)" in render_text(result)
+    assert "paired as changed" not in render_text(result)
     assert result.model_dump()["duplicated"] == 3
 
 
@@ -153,7 +154,14 @@ def test_double_load_with_changed_values(reverse: bool) -> None:
         assert sample.source is not None
         assert sample.target is None
     assert "value: 'a'" in render_text(result)
-    assert "(1 extra)" in render_text(result)
+    counts = "0 -> 2" if reverse else "2 -> 0"
+    assert f"copies: {counts} (1 paired as changed, 1 extra)" in render_text(result)
+
+
+def test_extra_copy_after_multiple_changed_pairs() -> None:
+    result = _compare([("1", "a"), ("1", "a")], [("1", "b"), ("1", "b"), ("1", "b")])
+    assert _totals(result) == (0, 0, 2, 0, 1)
+    assert "copies: 0 -> 3 (2 paired as changed, 1 extra)" in render_text(result)
 
 
 def test_unpaired_distinct_rows_still_count_as_removed() -> None:
