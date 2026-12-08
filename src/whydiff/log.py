@@ -18,6 +18,7 @@ import logging
 import re
 import sys
 from typing import TextIO
+from urllib.parse import unquote
 
 from whydiff.constants import LOGGER_NAME, SQL_LOG_LIMIT
 
@@ -26,8 +27,20 @@ from whydiff.constants import LOGGER_NAME, SQL_LOG_LIMIT
 _URI_PASSWORD = re.compile(
     r"(?P<head>[a-z][a-z0-9+.-]*://[^:/@\s]*:)\S*(?P<tail>@)(?=[^@\s]*(?:\s|$))", re.I
 )
-# sslpassword is the passphrase of the client key
-_DSN_PASSWORD = re.compile(r"(?P<head>\b(?:ssl)?password\s*=\s*)('[^']*'|\S+)", re.I)
+# libpq allows escaped quotes, backslashes and spaces in DSN values. An
+# unterminated quoted value is hidden to the end of the message.
+_DSN_PASSWORD = re.compile(
+    r"(?P<head>\b(?:ssl)?password\s*=\s*)"
+    r"(?:'(?:\\[\s\S]|[^'\\])*(?:'|\\?\Z)|(?:\\[\s\S]|[^\s\\])+\\?)",
+    re.I,
+)
+_URI_PARAMETER = re.compile(r"(?P<head>[?&](?P<key>[^?&=\s]+)=)[^&\s]*")
+
+
+def _redact_uri_parameter(match: re.Match[str]) -> str:
+    if unquote(match["key"]).lower() in ("password", "sslpassword"):
+        return match["head"] + "***"
+    return match[0]
 
 
 def get_logger(name: str | None = None) -> logging.Logger:
@@ -38,7 +51,8 @@ def get_logger(name: str | None = None) -> logging.Logger:
 def redact(text: str) -> str:
     """Hide passwords in connection URIs and ``password=...`` DSN parts."""
     text = _URI_PASSWORD.sub(r"\g<head>***\g<tail>", text)
-    return _DSN_PASSWORD.sub(r"\g<head>***", text)
+    text = _DSN_PASSWORD.sub(r"\g<head>***", text)
+    return _URI_PARAMETER.sub(_redact_uri_parameter, text)
 
 
 def printable(text: str) -> str:
