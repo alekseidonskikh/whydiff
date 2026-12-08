@@ -11,7 +11,7 @@
    so it runs only when it saves downloading more than ``bisection_threshold``
    rows.
 5. Download normalized rows only from the differing leaf segments and compare
-   them by key: removed, added, changed, and extra copies of matching rows.
+   them by key: removed, added, changed, and extra copies of matched or paired rows.
 """
 
 from __future__ import annotations
@@ -720,7 +720,11 @@ def _interval_columns(rows: Counter[Row], families: Sequence[TypeFamily], n_keys
                     break
                 try:
                     low = dt.datetime.fromisoformat(left)
-                    high = dt.datetime.fromisoformat(right) if right is not None else None
+                    high = (
+                        dt.datetime.fromisoformat(right)
+                        if right is not None and right != "infinity"
+                        else None
+                    )
                     if high is not None and low >= high:
                         break
                 except (ValueError, TypeError):
@@ -788,13 +792,16 @@ def _duplicate_row_diagnoses(
     if not count:
         return []
     scope = f"{side} extra copies"
+    message = f"{side} has extra copies of matched or paired rows"
+    if count >= defaults.DIAGNOSIS_MIN_ROWS:
+        message += "; possible repeated load"
     found = [
         Diagnosis(
             kind="duplicate_rows",
             scope=scope,
             rows=count,
             of_rows=count,
-            message=f"{side} has extra copies of matching rows; possible repeated load",
+            message=message,
         )
     ]
     if count < defaults.CONCENTRATION_MIN_ROWS or len(common) < defaults.CONCENTRATION_MIN_ROWS:
@@ -806,7 +813,10 @@ def _duplicate_row_diagnoses(
         value, n = min(values.items(), key=lambda item: (-item[1], repr(item[0])))
         share = n / count
         background = sum(row[i] == value for row in common) / len(common)
-        if share >= 0.9 and background <= 0.5:
+        if (
+            share >= defaults.DIAGNOSIS_MIN_SHARE
+            and background <= defaults.CONCENTRATION_MAX_BASE_SHARE
+        ):
             shown = "NULL" if value is None else repr(value)
             found.append(
                 Diagnosis(
@@ -880,6 +890,21 @@ def _compare_rows(
         if not ambiguous:
             added.append(row)
 
+    def record_duplicate(k: Row, row: Row, a_count: int, b_count: int, n: int) -> None:
+        result.duplicated += n
+        extra = extra_src if a_count > b_count else extra_tgt
+        extra[row] += n
+        if len(samples["duplicated"]) < sample_limit:
+            keep(
+                "duplicated",
+                k,
+                source=as_dict(row) if a_count else None,
+                target=as_dict(row) if b_count else None,
+                source_count=a_count,
+                target_count=b_count,
+                extra_copies=n,
+            )
+
     for k in sorted(src.keys() | tgt.keys(), key=_row_order):
         left_group = src.get(k)
         right_group = tgt.get(k)
@@ -900,38 +925,36 @@ def _compare_rows(
             a_count, b_count = left[row], right[row]
             unchanged.extend([row] * min(a_count, b_count))
             if a_count != b_count:
-                n = abs(a_count - b_count)
-                result.duplicated += n
-                extra = extra_src if a_count > b_count else extra_tgt
-                extra[row] = n
-                if len(samples["duplicated"]) < sample_limit:
-                    keep(
-                        "duplicated",
-                        k,
-                        source=as_dict(row),
-                        target=as_dict(row),
-                        source_count=a_count,
-                        target_count=b_count,
-                    )
+                record_duplicate(k, row, a_count, b_count, abs(a_count - b_count))
 
         # All copies of shared rows have been accounted for. The rest are
         # paired in a stable order; these pairs do not establish update history.
-        a_rows = [
-            row for row in sorted(left.keys() - shared, key=_row_order) for _ in range(left[row])
-        ]
-        b_rows = [
-            row for row in sorted(right.keys() - shared, key=_row_order) for _ in range(right[row])
-        ]
+        left_only = left.keys() - shared
+        right_only = right.keys() - shared
+        a_rows = [row for row in sorted(left_only, key=_row_order) for _ in range(left[row])]
+        b_rows = [row for row in sorted(right_only, key=_row_order) for _ in range(right[row])]
         paired = min(len(a_rows), len(b_rows))
-        ambiguous = len(left) > 1 or len(right) > 1
+        ambiguous = len(left_only) > 1 or len(right_only) > 1
         if paired and ambiguous:
             result.paired_duplicate_rows += paired
         for a, b in zip(a_rows[:paired], b_rows[:paired], strict=True):
             record_change(k, a, b, ambiguous=ambiguous)
-        for row in a_rows[paired:]:
-            record_removed(k, row, ambiguous=bool(paired and ambiguous))
-        for row in b_rows[paired:]:
-            record_added(k, row, ambiguous=bool(paired and ambiguous))
+        # Copies of a row already paired as changed are surplus, not removals
+        # or additions. Completely unpaired values still count as missing rows.
+        paired_left = set(a_rows[:paired])
+        paired_right = set(b_rows[:paired])
+        for row, n in Counter(a_rows[paired:]).items():
+            if row in paired_left:
+                record_duplicate(k, row, left[row], 0, n)
+            else:
+                for _ in range(n):
+                    record_removed(k, row, ambiguous=bool(paired and ambiguous))
+        for row, n in Counter(b_rows[paired:]).items():
+            if row in paired_right:
+                record_duplicate(k, row, 0, right[row], n)
+            else:
+                for _ in range(n):
+                    record_added(k, row, ambiguous=bool(paired and ambiguous))
 
     result.duplicated_source = extra_src.total()
     result.duplicated_target = extra_tgt.total()

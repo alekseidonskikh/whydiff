@@ -69,7 +69,7 @@ def render_text(result: DiffResult) -> str:
         add(f"added    {result.added:,}   (in target only)")
         add(f"changed  {result.changed:,}")
         if result.duplicated:
-            add(f"duplicated {result.duplicated:,}   (extra copies of matching rows)")
+            add(f"duplicated {result.duplicated:,}   (extra copies of matched or paired rows)")
             add(
                 f"         source: {result.duplicated_source:,}; "
                 f"target: {result.duplicated_target:,}"
@@ -118,10 +118,14 @@ def render_text(result: DiffResult) -> str:
             elif sm.kind == "duplicated":
                 values = "; ".join(
                     f"{col}: {_fmt(value)}"
-                    for col, value in (sm.source or {}).items()
+                    for col, value in (sm.source or sm.target or {}).items()
                     if col not in sm.key
                 )
-                add(f"  * {_key(sm)}  {values}  copies: {sm.source_count} -> {sm.target_count}")
+                surplus = f" ({sm.extra_copies:,} extra)" if sm.extra_copies is not None else ""
+                add(
+                    f"  * {_key(sm)}  {values}  copies: {sm.source_count} -> {sm.target_count}"
+                    f"{surplus}"
+                )
             else:
                 add(f"  {'-' if sm.kind == 'removed' else '+'} {_key(sm)}")
 

@@ -55,3 +55,6 @@ DIAGNOSIS_MIN_ROWS = 2
 #: Concentration (a key range, one value of a column) needs at least this many
 #: affected rows and as many unchanged rows to compare against.
 CONCENTRATION_MIN_ROWS = 5
+
+#: Maximum share of matching rows with the dominant value in a duplicate finding.
+CONCENTRATION_MAX_BASE_SHARE = 0.5
