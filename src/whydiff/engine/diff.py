@@ -1,6 +1,6 @@
 """Compare two tables that may live in different databases.
 
-1. Schema: match columns by name (case-insensitively), harmonize types.
+1. Schema: match columns by name, harmonize types.
 2. Count rows on both sides.
 3. Hash every row into one of N buckets by its key and compute, per bucket,
    ``count(*)`` and ``sum(row_hash)`` inside each database. Only these
@@ -20,7 +20,7 @@ import math
 import time
 from collections import Counter
 from collections.abc import Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, TypeVar
@@ -96,29 +96,93 @@ def _diagnosis_family(pair: _Pair) -> TypeFamily:
     return TypeFamily.OTHER
 
 
+def _resolve_name(name: str, aliases: Sequence[tuple[str, ...]]) -> int | None:
+    """Resolve an exact name first, then an unambiguous case-insensitive alias."""
+    matches = [i for i, names in enumerate(aliases) if name in names]
+    if not matches:
+        lname = name.lower()
+        matches = [i for i, names in enumerate(aliases) if any(n.lower() == lname for n in names)]
+    if len(matches) > 1:
+        raise LookupError(
+            f"Column {name!r} matches several columns that differ only in case; "
+            "write the name with the exact case"
+        )
+    return matches[0] if matches else None
+
+
 def _match_columns(
-    source: list[Column], target: list[Column], wanted: Sequence[str] | None, exclude: set[str]
+    source: list[Column],
+    target: list[Column],
+    wanted: Sequence[str] | None,
+    exclude: set[str],
+    *,
+    key: Sequence[str] = (),
 ) -> tuple[list[_Pair], SchemaDiff]:
-    """Pair columns present on both sides.
+    """Pair columns by exact name, then by a unique case-insensitive match.
 
-    ``wanted`` (None = all) and ``exclude`` are lowercase names. Columns they
-    leave out are ignored entirely: they are not compared and do not count as
-    a schema difference even if only one side has them.
+    A selection or exclusion can name either side of a pair. Ignored columns
+    do not count as a schema difference even if only one side has them.
     """
-    target_by_name = {c.name.lower(): c for c in target}
-    source_names = {c.name.lower() for c in source}
-    wanted_lower = set(wanted) if wanted is not None else None
+    target_by_name = {c.name: c for c in target}
+    matches = {c.name: target_by_name[c.name] for c in source if c.name in target_by_name}
+    source_groups: dict[str, list[Column]] = {}
+    target_groups: dict[str, list[Column]] = {}
+    for c in source:
+        if c.name not in matches:
+            source_groups.setdefault(c.name.lower(), []).append(c)
+    for c in target:
+        if c.name not in matches:
+            target_groups.setdefault(c.name.lower(), []).append(c)
+    ambiguous: set[str] = set()
+    for lname, group in source_groups.items():
+        candidates = target_groups.get(lname, [])
+        if not candidates:
+            continue
+        if len(group) == len(candidates) == 1:
+            matches[group[0].name] = candidates[0]
+        else:
+            ambiguous.update(c.name for c in (*group, *candidates))
 
-    def ignored(lname: str) -> bool:
-        return lname in exclude or (wanted_lower is not None and lname not in wanted_lower)
+    # Keep unmatched columns in the name lookup so an exact name cannot
+    # accidentally select a different, paired column with the same lowercase name.
+    matched_targets = {c.name for c in matches.values()}
+    entries: list[tuple[Column | None, Column | None]] = [(c, matches.get(c.name)) for c in source]
+    entries.extend((None, c) for c in target if c.name not in matched_targets)
+    aliases = [tuple(c.name for c in entry if c is not None) for entry in entries]
+    excluded_ids: set[int] = set()
+    unknown: list[str] = []
+    for name in sorted(exclude):
+        index = _resolve_name(name, aliases)
+        if index is None:
+            unknown.append(name)
+        else:
+            excluded_ids.add(index)
+    if unknown:
+        raise LookupError(f"Excluded columns not found in either table: {unknown}")
+    key_ids = [_resolve_name(name, aliases) for name in key]
+    if excluded_ids.intersection(key_ids):
+        raise ValueError("Key columns cannot be excluded")
+    wanted_by_name = {name: _resolve_name(name, aliases) for name in wanted or ()}
+    wanted_ids = set(wanted_by_name.values())
 
     pairs: list[_Pair] = []
     mismatches: list[TypeMismatch] = []
-    for src in source:
-        lname = src.name.lower()
-        tgt = target_by_name.get(lname)
-        if tgt is None or ignored(lname):
+    only_in_source: list[str] = []
+    only_in_target: list[str] = []
+    paired_ids: set[int] = set()
+    for i, (src, tgt) in enumerate(entries):
+        if i in excluded_ids or (wanted is not None and i not in wanted_ids):
             continue
+        if ambiguous.intersection(aliases[i]):
+            raise LookupError(f"Columns matching {aliases[i][0]!r} cannot be paired unambiguously")
+        if src is None:
+            assert tgt is not None
+            only_in_target.append(tgt.name)
+            continue
+        if tgt is None:
+            only_in_source.append(src.name)
+            continue
+        paired_ids.add(i)
         s, t, differed = _harmonize(src, tgt)
         if differed:
             mismatches.append(
@@ -134,18 +198,18 @@ def _match_columns(
                 )
             )
         pairs.append(_Pair(src.name, s, t))
+    missing_keys = [name for name, i in zip(key, key_ids, strict=True) if i not in paired_ids]
+    if missing_keys:
+        raise LookupError(f"Key columns not found in both tables: {missing_keys}")
+    if len(set(key_ids)) != len(key_ids):
+        raise ValueError("Key columns must be distinct")
+    missing = sorted(name for name, i in wanted_by_name.items() if i not in paired_ids)
+    if missing:
+        raise LookupError(f"Columns not found in both tables: {missing}")
     schema = SchemaDiff(
         compared_columns=[p.name for p in pairs],
-        only_in_source=[
-            c.name
-            for c in source
-            if c.name.lower() not in target_by_name and not ignored(c.name.lower())
-        ],
-        only_in_target=[
-            c.name
-            for c in target
-            if c.name.lower() not in source_names and not ignored(c.name.lower())
-        ],
+        only_in_source=only_in_source,
+        only_in_target=only_in_target,
         type_mismatches=mismatches,
     )
     return pairs, schema
@@ -174,8 +238,14 @@ def _both(parallel: bool, left: Any, right: Any, conns: Sequence[object] = ()) -
     with ThreadPoolExecutor(max_workers=2) as pool:
         a, b = pool.submit(left), pool.submit(right)
         try:
+            done, _ = wait((a, b), return_when=FIRST_EXCEPTION)
+            for future in (a, b):
+                if future in done:
+                    future.result()
             return a.result(), b.result()
         except BaseException:
+            a.cancel()
+            b.cancel()
             _cancel(*conns)
             raise
 
@@ -217,27 +287,47 @@ class _Side:
 
     def rows(self, rules: NormalizationRules, segments: Sequence[_Segment]) -> list[Row]:
         d = self.conn.dialect
-        by_modulus: dict[int, list[int]] = {}
+        by_modulus: dict[int, list[_Segment]] = {}
         for seg in segments:
-            by_modulus.setdefault(seg.modulus, []).append(seg.id)
+            by_modulus.setdefault(seg.modulus, []).append(seg)
         rows: list[Row] = []
-        for modulus, ids in sorted(by_modulus.items()):
-            for chunk in _chunks(ids, IDS_PER_QUERY):
+        for modulus, group in sorted(by_modulus.items()):
+            for chunk in _chunks(group, IDS_PER_QUERY):
+                ids = [seg.id for seg in chunk]
+                limit = sum(seg.size for seg in chunk)
+                expected = sum(
+                    seg.source_size if self.name == "source" else seg.target_size for seg in chunk
+                )
                 sql = d.segment_rows_query(
-                    self.table, self.keys, self.values, rules, modulus, chunk, self.where
+                    self.table, self.keys, self.values, rules, modulus, ids, self.where
+                )
+                # Count at most one extra row in the database, but never send it
+                # to the client. A limit alone could silently cut a growing segment.
+                sql = (
+                    f"select bounded.*, count(*) over () from ({sql} limit {limit + 1}) bounded "
+                    f"limit {limit}"
                 )
                 fetched = run_query(self.conn, sql, f"{self.name} rows % {modulus}")
-                rows.extend(tuple(None if v is None else str(v) for v in r) for r in fetched)
+                if len(fetched) != expected or (fetched and int(fetched[0][-1]) != expected):
+                    raise RuntimeError(
+                        f"{self.name} row count changed since checksums; retry the diff"
+                    )
+                rows.extend(tuple(None if v is None else str(v) for v in r[:-1]) for r in fetched)
         return rows
 
 
 @dataclass(frozen=True)
 class _Segment:
-    """Rows whose ``key_hash % modulus == id``; ``size`` is the larger side's count."""
+    """Rows whose ``key_hash % modulus == id``."""
 
     modulus: int
     id: int
-    size: int
+    source_size: int
+    target_size: int
+
+    @property
+    def size(self) -> int:
+        return max(self.source_size, self.target_size)
 
 
 def _differing(
@@ -245,10 +335,22 @@ def _differing(
 ) -> list[_Segment]:
     empty = (0, 0)
     return [
-        _Segment(modulus, s, max(a.get(s, empty)[0], b.get(s, empty)[0]))
+        _Segment(modulus, s, a.get(s, empty)[0], b.get(s, empty)[0])
         for s in sorted(a.keys() | b.keys())
         if a.get(s, empty) != b.get(s, empty)
     ]
+
+
+def _select_segments(segments: Sequence[_Segment], max_rows: int) -> list[_Segment]:
+    """Only download complete segments within the budget on each side."""
+    selected: list[_Segment] = []
+    budget = 0
+    for seg in segments:
+        if budget + seg.size > max_rows:
+            continue
+        selected.append(seg)
+        budget += seg.size
+    return selected
 
 
 def diff_tables(
@@ -324,27 +426,17 @@ def diff_tables(
         lambda: get_columns(target, tgt_ref, "target columns"),
         conns,
     )
-    key_lower = [k.lower() for k in key]
-    excluded = {e.lower() for e in exclude}
-    if excluded & set(key_lower):
-        raise ValueError("Key columns cannot be excluded")
-    known = {c.name.lower() for c in (*src_cols, *tgt_cols)}
-    unknown = sorted(excluded - known)
-    if unknown:
-        raise LookupError(f"Excluded columns not found in either table: {unknown}")
     # key columns are always compared, so naming them in ``columns`` is harmless
-    wanted = [*key_lower, *(c.lower() for c in columns)] if columns else None
-    all_pairs, schema = _match_columns(src_cols, tgt_cols, wanted, excluded)
-    by_name = {p.name.lower(): p for p in all_pairs}
-    missing_keys = [k for k in key if k.lower() not in by_name]
-    if missing_keys:
-        raise LookupError(f"Key columns not found in both tables: {missing_keys}")
-    if wanted:
-        missing = sorted(set(wanted) - by_name.keys())
-        if missing:
-            raise LookupError(f"Columns not found in both tables: {missing}")
-    keys = [by_name[k] for k in key_lower]
-    values = [p for p in all_pairs if p.name.lower() not in key_lower]
+    wanted = [*key, *columns] if columns else None
+    all_pairs, schema = _match_columns(src_cols, tgt_cols, wanted, set(exclude), key=key)
+    aliases = [(p.source.name, p.target.name) for p in all_pairs]
+    keys: list[_Pair] = []
+    for name in key:
+        index = _resolve_name(name, aliases)
+        assert index is not None  # validated by _match_columns
+        keys.append(all_pairs[index])
+    key_names = {p.name for p in keys}
+    values = [p for p in all_pairs if p.name not in key_names]
     compared = [*keys, *values]
     log.info(
         "schema: %d columns compared, %d only in source, %d only in target, %d type mismatches",
@@ -454,13 +546,7 @@ def diff_tables(
         )
 
     # 5. download within the row budget, then compare row by row
-    selected: list[_Segment] = []
-    budget = 0
-    for seg in leaves:
-        if selected and budget + seg.size > max_rows:
-            break
-        selected.append(seg)
-        budget += seg.size
+    selected = _select_segments(leaves, max_rows)
     if len(selected) < len(leaves):
         log.warning(
             "row budget of %s rows reached: inspecting %s of %s differing segments",
