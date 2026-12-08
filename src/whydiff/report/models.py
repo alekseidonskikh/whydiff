@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -44,6 +45,10 @@ class BucketStats(BaseModel):
     segments: int = Field(default=0, description="Differing segments after bisection.")
     inspected: int = Field(default=0, description="Segments downloaded and compared.")
     rows_downloaded: int = Field(default=0, description="Rows fetched from both sides.")
+    row_budget: int | None = Field(default=None, description="Row budget per side.")
+    smallest_differing_segment: int | None = Field(
+        default=None, description="Smallest differing segment's larger side, in rows."
+    )
 
 
 class ColumnChange(BaseModel):
@@ -94,5 +99,9 @@ class DiffResult(BaseModel):
     truncated: bool = Field(
         default=False,
         description="True when not every differing segment was inspected row by row.",
+    )
+    row_comparison: Literal["complete", "partial", "not_inspected"] | None = Field(
+        default=None,
+        description="Coverage of differing segments; partial counts cover inspected segments only.",
     )
     elapsed_seconds: float = 0.0

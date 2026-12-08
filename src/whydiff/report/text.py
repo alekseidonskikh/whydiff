@@ -53,6 +53,15 @@ def render_text(result: DiffResult) -> str:
         add(f"fetched  {_rows(b.rows_downloaded)}")
     if result.truncated:
         add(f"         row budget reached: inspected {b.inspected:,} of {b.segments:,} segments")
+        if not b.inspected:
+            add("         no differing segments inspected; row differences and diagnosis unknown")
+            if b.smallest_differing_segment is not None:
+                add(f"         smallest differing segment: {_rows(b.smallest_differing_segment)}")
+                if b.row_budget is not None:
+                    add(f"         row budget: {_rows(b.row_budget)} per side")
+                add(f"         increase --max-rows to at least {b.smallest_differing_segment}")
+        else:
+            add("         counts and diagnoses cover inspected segments only; may be biased")
 
     if result.removed or result.added or result.changed:
         add("")
@@ -95,6 +104,8 @@ def render_text(result: DiffResult) -> str:
 
     add("")
     verdict = "IDENTICAL" if result.status is Status.IDENTICAL else "DIFFERENT"
+    if result.truncated:
+        verdict += " (row comparison incomplete)"
     add(f"{verdict} in {result.elapsed_seconds:.2f}s")
     # names of tables and columns come from the database and are not quoted
     return "\n".join(printable(line) for line in lines)
