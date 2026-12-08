@@ -90,8 +90,8 @@ def test_extra_copies_are_not_removed_or_added() -> None:
 
 def test_pairing_is_deterministic_after_exact_matches() -> None:
     common = ("1", "common")
-    source = [("1", "b"), common, ("1", "a"), ("2", "x"), ("2", "x")]
-    target = [("1", "z"), ("1", "y"), common, ("3", "x"), ("3", "x")]
+    source: list[Row] = [("1", "b"), common, ("1", "a"), ("2", "x"), ("2", "x")]
+    target: list[Row] = [("1", "z"), ("1", "y"), common, ("3", "x"), ("3", "x")]
     result = _compare(source, target)
     assert _totals(result) == (2, 2, 2, 0, 0)
     assert result.paired_duplicate_rows == 2
