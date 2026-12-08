@@ -21,7 +21,10 @@ from whydiff.log import configure_logging, get_logger, printable, redact, shorte
         ("greenplum://u:p%40ss@h/x?sslmode=require", "greenplum://u:***@h/x?sslmode=require"),
         ("host=db password=s3cr3t user=bob", "host=db password=*** user=bob"),
         ("host=db password='a b c' user=bob", "host=db password=*** user=bob"),
-        ("postgresql://db/x?sslpassword=k3y&sslmode=require", "postgresql://db/x?sslpassword=***"),
+        (
+            "postgresql://db/x?sslpassword=k3y&sslmode=require",
+            "postgresql://db/x?sslpassword=***&sslmode=require",
+        ),
         ("postgresql://bob:p@ss@db/x failed", "postgresql://bob:***@db/x failed"),
         ("duckdb:///tmp/x.duckdb", "duckdb:///tmp/x.duckdb"),
     ],

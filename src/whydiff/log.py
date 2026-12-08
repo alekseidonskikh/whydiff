@@ -28,19 +28,22 @@ _URI_PASSWORD = re.compile(
     r"(?P<head>[a-z][a-z0-9+.-]*://[^:/@\s]*:)\S*(?P<tail>@)(?=[^@\s]*(?:\s|$))", re.I
 )
 # libpq allows escaped quotes, backslashes and spaces in DSN values. An
-# unterminated quoted value is hidden to the end of the message.
+# unterminated quoted value is hidden to the end of the message. Also accept
+# double quotes used in shell assignments of PGPASSWORD.
 _DSN_PASSWORD = re.compile(
-    r"(?P<head>\b(?:ssl)?password\s*=\s*)"
-    r"(?:'(?:\\[\s\S]|[^'\\])*(?:'|\\?\Z)|(?:\\[\s\S]|[^\s\\])+\\?)",
+    r"(?P<head>\b(?:ssl|pg)?password\s*=\s*)"
+    r"(?:'(?:\\[\s\S]|[^'\\])*(?:'(?:\\[\s\S]|[^\s\\])*\\?|\\?\Z)|"
+    r'"(?:\\[\s\S]|[^"\\])*(?:"(?:\\[\s\S]|[^\s\\])*\\?|\\?\Z)|'
+    r"(?:\\[\s\S]|[^\s\\])+\\?)",
     re.I,
 )
+_URI = re.compile(r"[a-z][a-z0-9+.-]*://\S+", re.I)
 _URI_PARAMETER = re.compile(r"(?P<head>[?&](?P<key>[^?&=\s]+)=)[^&\s]*")
+_PASSWORD_KEYS = {"password", "sslpassword", "pgpassword"}
 
 
-def _redact_uri_parameter(match: re.Match[str]) -> str:
-    if unquote(match["key"]).lower() in ("password", "sslpassword"):
-        return match["head"] + "***"
-    return match[0]
+def _password_parameter(match: re.Match[str]) -> bool:
+    return unquote(match["key"]).lower() in _PASSWORD_KEYS
 
 
 def get_logger(name: str | None = None) -> logging.Logger:
@@ -49,10 +52,36 @@ def get_logger(name: str | None = None) -> logging.Logger:
 
 
 def redact(text: str) -> str:
-    """Hide passwords in connection URIs and ``password=...`` DSN parts."""
-    text = _URI_PASSWORD.sub(r"\g<head>***\g<tail>", text)
-    text = _DSN_PASSWORD.sub(r"\g<head>***", text)
-    return _URI_PARAMETER.sub(_redact_uri_parameter, text)
+    """Hide passwords in connection URIs, DSN parts and PGPASSWORD assignments."""
+    # Work on the original text so an overlapping URI/userinfo match cannot
+    # expose part of a password already matched by another rule.
+    spans = [(m.end("head"), m.start("tail")) for m in _URI_PASSWORD.finditer(text)]
+    uri_parameters: dict[int, int] = {}
+    for uri in _URI.finditer(text):
+        for param in _URI_PARAMETER.finditer(uri[0]):
+            if _password_parameter(param):
+                offset = uri.start()
+                uri_parameters[offset + param.start("key")] = uri.end()
+                spans.append((offset + param.end("head"), offset + param.end()))
+    # A URI parameter ends at &, but a libpq DSN value does not. Do not apply
+    # the DSN rule to a URI parameter unless it extends outside the URI token.
+    for match in _DSN_PASSWORD.finditer(text):
+        if match.end() > uri_parameters.get(match.start(), -1):
+            spans.append((match.end("head"), match.end()))
+    # An error message may contain just the query string, not the whole URI.
+    for param in _URI_PARAMETER.finditer(text):
+        if _password_parameter(param):
+            spans.append((param.end("head"), param.end()))
+
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    for start, end in reversed(merged):
+        text = text[:start] + "***" + text[end:]
+    return text
 
 
 def printable(text: str) -> str:

@@ -125,13 +125,14 @@ def _match_columns(
     """
     target_by_name = {c.name: c for c in target}
     matches = {c.name: target_by_name[c.name] for c in source if c.name in target_by_name}
+    exact_targets = {c.name for c in matches.values()}
     source_groups: dict[str, list[Column]] = {}
     target_groups: dict[str, list[Column]] = {}
     for c in source:
         if c.name not in matches:
             source_groups.setdefault(c.name.lower(), []).append(c)
     for c in target:
-        if c.name not in matches:
+        if c.name not in exact_targets:
             target_groups.setdefault(c.name.lower(), []).append(c)
     ambiguous: set[str] = set()
     for lname, group in source_groups.items():
@@ -174,7 +175,11 @@ def _match_columns(
         if i in excluded_ids or (wanted is not None and i not in wanted_ids):
             continue
         if ambiguous.intersection(aliases[i]):
-            raise LookupError(f"Columns matching {aliases[i][0]!r} cannot be paired unambiguously")
+            names = sorted(name for name in ambiguous if name.lower() == aliases[i][0].lower())
+            raise LookupError(
+                f"Columns {names} cannot be paired unambiguously; "
+                "exclude them with --exclude or select other columns with --columns"
+            )
         if src is None:
             assert tgt is not None
             only_in_target.append(tgt.name)
@@ -294,23 +299,35 @@ class _Side:
         for modulus, group in sorted(by_modulus.items()):
             for chunk in _chunks(group, IDS_PER_QUERY):
                 ids = [seg.id for seg in chunk]
-                limit = sum(seg.size for seg in chunk)
                 expected = sum(
                     seg.source_size if self.name == "source" else seg.target_size for seg in chunk
                 )
                 sql = d.segment_rows_query(
                     self.table, self.keys, self.values, rules, modulus, ids, self.where
                 )
-                # Count at most one extra row in the database, but never send it
-                # to the client. A limit alone could silently cut a growing segment.
-                sql = (
-                    f"select bounded.*, count(*) over () from ({sql} limit {limit + 1}) bounded "
-                    f"limit {limit}"
-                )
-                fetched = run_query(self.conn, sql, f"{self.name} rows % {modulus}")
-                if len(fetched) != expected or (fetched and int(fetched[0][-1]) != expected):
+                label = f"{self.name} rows % {modulus}"
+                fetched: Sequence[Sequence[Any]]
+                if expected == 0:
+                    # LIMIT 0 would hide a newly inserted row. Fetch only a count.
+                    count_sql = f"select count(*) from ({sql} limit 1) bounded"
+                    count = run_query(self.conn, count_sql, label)
+                    changed = int(count[0][0]) != 0
+                    fetched = []
+                else:
+                    # Count one extra row in the database without downloading it.
+                    sql = (
+                        "select bounded.*, count(*) over () "
+                        f"from ({sql} limit {expected + 1}) bounded limit {expected}"
+                    )
+                    fetched = run_query(self.conn, sql, label)
+                    changed = len(fetched) != expected or (
+                        bool(fetched) and int(fetched[0][-1]) != expected
+                    )
+                if changed:
                     raise RuntimeError(
-                        f"{self.name} row count changed since checksums; retry the diff"
+                        f"{self.name} row count changed since checksums; "
+                        "the table may have changed or the filter may be non-deterministic. "
+                        "Use a consistent snapshot (without --no-snapshot) and a stable filter"
                     )
                 rows.extend(tuple(None if v is None else str(v) for v in r[:-1]) for r in fetched)
         return rows
@@ -344,12 +361,13 @@ def _differing(
 def _select_segments(segments: Sequence[_Segment], max_rows: int) -> list[_Segment]:
     """Only download complete segments within the budget on each side."""
     selected: list[_Segment] = []
-    budget = 0
+    source_budget = target_budget = 0
     for seg in segments:
-        if budget + seg.size > max_rows:
+        if source_budget + seg.source_size > max_rows or target_budget + seg.target_size > max_rows:
             continue
         selected.append(seg)
-        budget += seg.size
+        source_budget += seg.source_size
+        target_budget += seg.target_size
     return selected
 
 
@@ -547,13 +565,22 @@ def diff_tables(
 
     # 5. download within the row budget, then compare row by row
     selected = _select_segments(leaves, max_rows)
-    if len(selected) < len(leaves):
+    truncated = len(selected) < len(leaves)
+    smallest = min((seg.size for seg in leaves), default=None)
+    if truncated:
         log.warning(
             "row budget of %s rows reached: inspecting %s of %s differing segments",
             f"{max_rows:,}",
             f"{len(selected):,}",
             f"{len(leaves):,}",
         )
+        if not selected:
+            log.warning(
+                "no differing segments inspected; increase --max-rows to at least %s",
+                smallest,
+            )
+        else:
+            log.warning("counts and diagnoses cover inspected segments only; may be biased")
     rows_src, rows_tgt = _both(
         parallel, lambda: src.rows(rules, selected), lambda: tgt.rows(rules, selected), conns
     )
@@ -581,13 +608,17 @@ def diff_tables(
             segments=len(leaves),
             inspected=len(selected),
             rows_downloaded=len(rows_src) + len(rows_tgt),
+            row_budget=max_rows,
+            smallest_differing_segment=smallest,
         ),
-        truncated=len(selected) < len(leaves),
+        truncated=truncated,
+        row_comparison=("partial" if selected else "not_inspected") if truncated else "complete",
     )
     names = [p.name for p in compared]
-    affected = _compare_rows(result, rows_src, rows_tgt, len(keys), names, sample_limit)
-    families = [_diagnosis_family(p) for p in compared]
-    result.diagnoses = diagnose(names, families, len(keys), affected)
+    if selected:
+        affected = _compare_rows(result, rows_src, rows_tgt, len(keys), names, sample_limit)
+        families = [_diagnosis_family(p) for p in compared]
+        result.diagnoses = diagnose(names, families, len(keys), affected)
     if first or n_src != n_tgt or schema.differs:
         result.status = Status.DIFFERENT
     result.elapsed_seconds = round(time.perf_counter() - started, 3)
@@ -601,14 +632,18 @@ def diff_tables(
             )
     for d in result.diagnoses:
         log.info("diagnosis: %s%s", f"{d.column}: " if d.column else "", d.message)
-    log.info(
-        "%s: %s removed, %s added, %s changed in %.2fs",
-        result.status.value,
-        f"{result.removed:,}",
-        f"{result.added:,}",
-        f"{result.changed:,}",
-        result.elapsed_seconds,
-    )
+    if truncated and not selected:
+        log.info("%s: no rows inspected in %.2fs", result.status.value, result.elapsed_seconds)
+    else:
+        log.info(
+            "%s: %s removed, %s added, %s changed%s in %.2fs",
+            result.status.value,
+            f"{result.removed:,}",
+            f"{result.added:,}",
+            f"{result.changed:,}",
+            " (inspected segments only)" if truncated else "",
+            result.elapsed_seconds,
+        )
     return result
 
 
