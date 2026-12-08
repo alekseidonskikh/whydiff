@@ -856,6 +856,7 @@ def _compare_rows(
     unchanged: list[Row] = []
     extra_src: Counter[Row] = Counter()
     extra_tgt: Counter[Row] = Counter()
+
     def record_change(k: Row, a: Row, b: Row, *, ambiguous: bool = False) -> None:
         changed = [names[i] for i in range(n_keys, len(names)) if a[i] != b[i]]
         result.changed += 1
