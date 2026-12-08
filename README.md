@@ -46,8 +46,9 @@ timestamp precision, rounding, a unit change like x100, a constant offset,
 float noise, trimmed, case-changed or truncated text, `''` vs `NULL`, values
 set to `NULL` or filled in, flipped booleans, swapped columns. It also checks
 whether the affected rows sit in one key range or time window, or share one
-value of some column. Value patterns must cover at least 95% of the affected rows and are not
-inferred from a single row.
+value of some column. Value patterns must cover at least 95% of the affected
+rows and are not inferred from a single row. A single observed extra copy is
+reported as a fact, not as evidence of a repeated load.
 
 ## Try it
 
@@ -97,9 +98,13 @@ rows, counting each copy. If a row occurs on both sides but with different
 multiplicities, the extra copies are counted as `duplicated`, with separate
 counts for source and target. The remaining rows with the same key are paired
 in sorted order (NULL first, then normalized text), and count as `changed`.
-Unpaired rows count as `removed` or `added`. These pairs describe a diff,
-not the actual history of updates. Where several distinct rows share a key,
-value-pattern diagnoses omit ambiguous pairs and residual rows.
+Extra copies of a row already paired as changed also count as `duplicated`.
+Rows that were never matched or paired count as `removed` or `added`, even
+if they repeat. These pairs describe a diff, not the actual history of updates.
+After matching identical rows, if either side has several distinct remaining
+values for a key, value-pattern diagnoses omit ambiguous pairs and their
+unpaired rows. Duplicate samples show the original multiplicities and the
+number of extra copies separately.
 
 The `duplicate_keys_source` and `duplicate_keys_target` JSON fields count
 keys that repeat in the inspected segments, not the whole table. To check for
@@ -113,9 +118,10 @@ incomplete even with this flag.
 
 ## How it works
 
-1. Columns are matched by name, ignoring case. Types are harmonized across
-   databases, so an `integer` on one side and a `numeric(12,2)` on the other
-   are both compared as decimals.
+1. Columns are matched by exact name first, then by unambiguous
+   case-insensitive name. Types are harmonized across databases, so an
+   `integer` on one side and a `numeric(12,2)` on the other are both
+   compared as decimals.
 2. Every value is turned into a canonical string. Numbers are compared
    exactly by default: `1.50` equals `1.5`, but `1.2e-7` does not equal
    `3.4e-7`. Rounding (`--decimal-scale`, `--float-digits`), timestamp

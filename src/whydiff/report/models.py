@@ -64,6 +64,7 @@ class RowSample(BaseModel):
     changed_columns: list[str] = Field(default_factory=list)
     source_count: int | None = None  # multiplicity for a duplicated sample
     target_count: int | None = None
+    extra_copies: int | None = None  # surplus after matching and pairing
 
 
 class Diagnosis(BaseModel):
@@ -93,11 +94,13 @@ class DiffResult(BaseModel):
     removed: int = 0
     added: int = 0
     changed: int = 0
-    duplicated: int = Field(default=0, description="Extra copies of shared rows on either side.")
+    duplicated: int = Field(
+        default=0, description="Extra copies of matched or paired rows on either side."
+    )
     duplicated_source: int = 0
     duplicated_target: int = 0
     paired_duplicate_rows: int = Field(
-        default=0, description="Changed pairs at keys with multiple distinct rows."
+        default=0, description="Changed pairs with multiple distinct residual rows on either side."
     )
     duplicate_keys_source: int = Field(default=0, description="Repeated keys in inspected rows.")
     duplicate_keys_target: int = Field(default=0, description="Repeated keys in inspected rows.")

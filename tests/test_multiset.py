@@ -52,7 +52,7 @@ def _totals(result: DiffResult) -> tuple[int, int, int, int, int]:
 
 
 def _oracle(source: list[Row], target: list[Row], n_keys: int) -> tuple[int, int, int, int, int]:
-    """Independent list-based matching, with no row counters or sorting."""
+    """List-based oracle: remove matches, pair rows, then count leftover copies."""
     left, right = source.copy(), target.copy()
     common = set(source) & set(target)
     for row in source:
@@ -63,15 +63,31 @@ def _oracle(source: list[Row], target: list[Row], n_keys: int) -> tuple[int, int
     copies_right = sum(row in common for row in right)
     left = [row for row in left if row not in common]
     right = [row for row in right if row not in common]
+    # Pairing order is part of the contract. Use list deletion rather than
+    # counters or the engine's grouping and pairing implementation.
+    left.sort(key=lambda row: tuple((v is not None, v or "") for v in row))
+    right.sort(key=lambda row: tuple((v is not None, v or "") for v in row))
     changed = 0
+    paired_left: set[Row] = set()
+    paired_right: set[Row] = set()
     for row in left.copy():
         for candidate in right:
             if row[:n_keys] == candidate[:n_keys]:
                 left.remove(row)
                 right.remove(candidate)
+                paired_left.add(row)
+                paired_right.add(candidate)
                 changed += 1
                 break
-    return len(left), len(right), changed, copies_left, copies_right
+    surplus_left = sum(row in paired_left for row in left)
+    surplus_right = sum(row in paired_right for row in right)
+    return (
+        len(left) - surplus_left,
+        len(right) - surplus_right,
+        changed,
+        copies_left + surplus_left,
+        copies_right + surplus_right,
+    )
 
 
 def test_extra_copies_are_not_removed_or_added() -> None:
@@ -109,9 +125,75 @@ def test_extra_copies_are_classified_before_pairing_other_rows() -> None:
     b = ("1", "b")
     c = ("1", "c")
     result = _compare([a, a, b, b], [a, c])
-    assert _totals(result) == (1, 0, 1, 1, 0)
-    assert result.duplicated == 1
+    assert _totals(result) == (0, 0, 1, 2, 0)
+    assert result.duplicated == 2
     assert result.column_changes[0].rows_changed == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_double_load_with_changed_values(reverse: bool) -> None:
+    source: list[Row] = [(str(i), "a") for i in range(50)] * 2
+    target: list[Row] = [(str(i), "b") for i in range(50)]
+    if reverse:
+        source, target = target, source
+    result = _compare(source, target)
+    assert _totals(result) == ((0, 0, 50, 0, 50) if reverse else (0, 0, 50, 50, 0))
+    assert result.paired_duplicate_rows == 0
+    finding = next(d for d in result.diagnoses if d.kind == "duplicate_rows")
+    assert finding.rows == finding.of_rows == 50
+    assert "possible repeated load" in finding.message
+    sample = next(s for s in result.samples if s.kind == "duplicated")
+    assert (sample.source_count, sample.target_count) == ((0, 2) if reverse else (2, 0))
+    assert sample.extra_copies == 1
+    if reverse:
+        assert sample.source is None
+        assert sample.target is not None
+    else:
+        assert sample.source is not None
+        assert sample.target is None
+    assert "value: 'a'" in render_text(result)
+    assert "(1 extra)" in render_text(result)
+
+
+def test_unpaired_distinct_rows_still_count_as_removed() -> None:
+    result = _compare([("1", "a"), ("1", "a"), ("1", "z"), ("1", "z")], [("1", "b")])
+    assert _totals(result) == (2, 0, 1, 1, 0)
+    assert result.paired_duplicate_rows == 1
+
+
+def test_repeated_rows_at_missing_key_are_removed() -> None:
+    result = _compare([("1", "a"), ("1", "a")], [])
+    assert _totals(result) == (2, 0, 0, 0, 0)
+
+
+def test_shared_version_leaves_unambiguous_pair() -> None:
+    source: list[Row] = [(str(i), value) for i in range(50) for value in ("common", "y")]
+    target: list[Row] = [(str(i), value) for i in range(50) for value in ("common", "Y")]
+    result = _compare([], [])
+    affected = _compare_rows(result, source, target, 1, _NAMES, 0, _FAMILIES)
+    assert _totals(result) == (0, 0, 50, 0, 0)
+    assert result.paired_duplicate_rows == 0
+    assert len(affected.changed) == 50
+    assert all(a[1] == "y" and b[1] == "Y" for a, b in affected.changed)
+    assert "not update history" not in render_text(result)
+
+
+def test_one_extra_copy_is_fact_not_pattern() -> None:
+    result = _compare([("1", "a"), ("1", "a")], [("1", "a")])
+    finding = next(d for d in result.diagnoses if d.kind == "duplicate_rows")
+    assert finding.rows == 1
+    assert "repeated load" not in finding.message
+
+
+@pytest.mark.parametrize("dominant,expected", [(18, False), (19, True)])
+def test_duplicate_concentration_threshold(dominant: int, expected: bool) -> None:
+    common: list[Row] = [(str(i), "other") for i in range(50)]
+    a, b = ("100", "batch-7"), ("101", "batch-8")
+    result = _compare(
+        [*common, a, b, *([a] * dominant), *([b] * (20 - dominant))],
+        [*common, a, b],
+    )
+    assert any(d.kind == "concentrated" for d in result.diagnoses) is expected
 
 
 def test_duplicate_row_concentration() -> None:
@@ -123,15 +205,26 @@ def test_duplicate_row_concentration() -> None:
     assert "batch-7" in diagnosis.message
 
 
-def test_version_history_hint() -> None:
+@pytest.mark.parametrize("end", [None, "9999-12-31", "infinity"])
+def test_version_history_hint(end: str | None) -> None:
     names = ["id", "valid_from", "valid_to"]
     families = [TypeFamily.INTEGER, TypeFamily.DATE, TypeFamily.DATE]
     a = ("1", "2026-01-01", "2026-02-01")
-    b = ("1", "2026-02-01", None)
+    b = ("1", "2026-02-01", end)
     result = _compare([a, b], [a], names=names, families=families)
     diagnosis = next(d for d in result.diagnoses if d.kind == "duplicate_keys")
     assert "valid_from" in diagnosis.message and "valid_to" in diagnosis.message
     assert "--scd2 is planned" in diagnosis.message
+
+
+def test_overlapping_open_intervals_do_not_suggest_scd2() -> None:
+    names = ["id", "valid_from", "valid_to"]
+    families = [TypeFamily.INTEGER, TypeFamily.DATE, TypeFamily.DATE]
+    a = ("1", "2026-01-01", "infinity")
+    b = ("1", "2026-02-01", "2026-03-01")
+    result = _compare([a, b], [a], names=names, families=families)
+    finding = next(d for d in result.diagnoses if d.kind == "duplicate_keys")
+    assert "--scd2" not in finding.message
 
 
 def test_key_only_rows() -> None:
@@ -186,10 +279,22 @@ def test_duplicate_keys_with_nulls_in_database(backend: Any) -> None:
     a, b = make_table(backend, source, ddl), make_table(backend, target, ddl)
     result = diff_tables(backend, a, backend, b, ["id", "region"], count_duplicate_keys=True)
     assert result.status is Status.DIFFERENT
-    assert _totals(result) == (0, 1, 1, 1, 0)
+    assert _totals(result) == (0, 0, 1, 1, 1)
     assert result.duplicate_keys_source == 2
     assert result.duplicate_keys_target == 1
     assert result.duplicate_key_rows_source_total == result.duplicate_key_rows_target_total == 2
+
+
+def test_case_diagnosis_after_matching_shared_version(backend: Any) -> None:
+    ddl = "(id integer, value text)"
+    source = [(i, value) for i in range(50) for value in ("common", "y")]
+    target = [(i, value) for i in range(50) for value in ("common", "Y")]
+    a, b = make_table(backend, source, ddl), make_table(backend, target, ddl)
+    result = diff_tables(backend, a, backend, b, ["id"])
+    assert _totals(result) == (0, 0, 50, 0, 0)
+    assert result.paired_duplicate_rows == 0
+    finding = next(d for d in result.diagnoses if d.kind == "case")
+    assert finding.rows == finding.of_rows == 50
 
 
 def test_full_duplicate_count_in_equal_tables(backend: Any) -> None:
@@ -226,8 +331,8 @@ def test_multiset_across_databases(postgres: Any, duckdb_backend: Any) -> None:
     a = make_table(postgres, source, ddl)
     b = make_table(duckdb_backend, target, ddl)
     for left, s, right, t, expected in (
-        (postgres, a, duckdb_backend, b, (0, 1, 1, 1, 0)),
-        (duckdb_backend, b, postgres, a, (1, 0, 1, 0, 1)),
+        (postgres, a, duckdb_backend, b, (0, 0, 1, 1, 1)),
+        (duckdb_backend, b, postgres, a, (0, 0, 1, 1, 1)),
     ):
         result = diff_tables(
             left,
