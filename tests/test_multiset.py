@@ -132,7 +132,8 @@ def test_extra_copies_are_classified_before_pairing_other_rows() -> None:
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_double_load_with_changed_values(reverse: bool) -> None:
-    source: list[Row] = [(str(i), "a") for i in range(50)] * 2
+    source: list[Row] = [(str(i), "a") for i in range(50)]
+    source *= 2
     target: list[Row] = [(str(i), "b") for i in range(50)]
     if reverse:
         source, target = target, source
