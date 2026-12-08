@@ -175,9 +175,9 @@ def _match_columns(
         if i in excluded_ids or (wanted is not None and i not in wanted_ids):
             continue
         if ambiguous.intersection(aliases[i]):
-            group = sorted(name for name in ambiguous if name.lower() == aliases[i][0].lower())
+            names = sorted(name for name in ambiguous if name.lower() == aliases[i][0].lower())
             raise LookupError(
-                f"Columns {group} cannot be paired unambiguously; "
+                f"Columns {names} cannot be paired unambiguously; "
                 "exclude them with --exclude or select other columns with --columns"
             )
         if src is None:
