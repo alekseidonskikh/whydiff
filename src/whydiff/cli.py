@@ -129,6 +129,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="do not hold one REPEATABLE READ transaction for the whole diff (Postgres)",
     )
+    d.add_argument(
+        "--count-duplicate-keys",
+        action="store_true",
+        help="count extra rows per native key over each filtered table (extra scan)",
+    )
     d.add_argument("--json", action="store_true", help="print the result as JSON")
     return parser
 
@@ -187,6 +192,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_bisection_levels=0 if args.no_bisect else defaults.MAX_BISECTION_LEVELS,
                 max_rows=args.max_rows,
                 sample_limit=args.samples,
+                count_duplicate_keys=args.count_duplicate_keys,
             )
         finally:
             source.close()

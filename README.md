@@ -46,8 +46,8 @@ timestamp precision, rounding, a unit change like x100, a constant offset,
 float noise, trimmed, case-changed or truncated text, `''` vs `NULL`, values
 set to `NULL` or filled in, flipped booleans, swapped columns. It also checks
 whether the affected rows sit in one key range or time window, or share one
-value of some column. A finding is shown only if it covers at least 95% of the
-affected rows, and never for a single row.
+value of some column. Value patterns must cover at least 95% of the affected rows and are not
+inferred from a single row.
 
 ## Try it
 
@@ -90,6 +90,27 @@ result = diff_tables(connect("postgresql://..."), "orders", connect("duckdb:///d
 print(render_text(result))
 ```
 
+## Repeated keys
+
+A key can appear more than once. whydiff first matches identical normalized
+rows, counting each copy. If a row occurs on both sides but with different
+multiplicities, the extra copies are counted as `duplicated`, with separate
+counts for source and target. The remaining rows with the same key are paired
+in sorted order (NULL first, then normalized text), and count as `changed`.
+Unpaired rows count as `removed` or `added`. These pairs describe a diff,
+not the actual history of updates. Where several distinct rows share a key,
+value-pattern diagnoses omit ambiguous pairs and residual rows.
+
+The `duplicate_keys_source` and `duplicate_keys_target` JSON fields count
+keys that repeat in the inspected segments, not the whole table. To check for
+extra rows per key across both filtered tables, including equal segments, use
+`--count-duplicate-keys` (Python: `count_duplicate_keys=True`). This adds one
+aggregate query per side and uses the database's native key grouping, including
+NULL keys. The totals may differ from duplicate counts after normalization.
+Equal tables can have duplicates; the extra scan does not change the verdict.
+If the download budget prevents inspection, row counts and diagnoses remain
+incomplete even with this flag.
+
 ## How it works
 
 1. Columns are matched by name, ignoring case. Types are harmonized across
@@ -108,9 +129,10 @@ print(render_text(result))
    scan of the table, so it only runs when it saves downloading more than
    10,000 rows. On the demo above this brings the download from 252,547 rows
    to 12,913.
-5. Rows are downloaded only from the differing segments and compared by key.
-6. The diagnosis runs on those rows. The unchanged rows from the same segments
-   are a random sample of the table and serve as the baseline.
+5. Rows are downloaded only from complete differing segments within the row
+   budget and compared by key as multisets.
+6. The diagnosis runs on those rows. Unchanged rows from the same segments
+   serve as the baseline, which may not represent the whole table.
 
 The SQL for each database is tested against a reference implementation in
 plain Python, so the same data gets the same hash everywhere.
