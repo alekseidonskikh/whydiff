@@ -57,11 +57,13 @@ class ColumnChange(BaseModel):
 
 
 class RowSample(BaseModel):
-    kind: str  # "removed" | "added" | "changed"
+    kind: str  # "removed" | "added" | "changed" | "duplicated"
     key: dict[str, str | None]
     source: dict[str, str | None] | None = None
     target: dict[str, str | None] | None = None
     changed_columns: list[str] = Field(default_factory=list)
+    source_count: int | None = None  # multiplicity for a duplicated sample
+    target_count: int | None = None
 
 
 class Diagnosis(BaseModel):
@@ -70,8 +72,8 @@ class Diagnosis(BaseModel):
     kind: str = Field(description="e.g. timezone, rounding, truncation, range, concentrated")
     scope: str = Field(description="changed, removed or added rows")
     column: str | None = None
-    rows: int = Field(description="Rows the finding explains.")
-    of_rows: int = Field(default=0, description="Rows it was checked against.")
+    rows: int = Field(description="Rows or keys the finding explains, as specified by scope.")
+    of_rows: int = Field(default=0, description="Rows or keys it was checked against.")
     message: str
 
 
@@ -91,8 +93,20 @@ class DiffResult(BaseModel):
     removed: int = 0
     added: int = 0
     changed: int = 0
-    duplicate_keys_source: int = 0
-    duplicate_keys_target: int = 0
+    duplicated: int = Field(default=0, description="Extra copies of shared rows on either side.")
+    duplicated_source: int = 0
+    duplicated_target: int = 0
+    paired_duplicate_rows: int = Field(
+        default=0, description="Changed pairs at keys with multiple distinct rows."
+    )
+    duplicate_keys_source: int = Field(default=0, description="Repeated keys in inspected rows.")
+    duplicate_keys_target: int = Field(default=0, description="Repeated keys in inspected rows.")
+    duplicate_key_rows_source_total: int | None = Field(
+        default=None, description="Extra rows per native key across the filtered source table."
+    )
+    duplicate_key_rows_target_total: int | None = Field(
+        default=None, description="Extra rows per native key across the filtered target table."
+    )
     column_changes: list[ColumnChange] = Field(default_factory=list)
     samples: list[RowSample] = Field(default_factory=list)
     diagnoses: list[Diagnosis] = Field(default_factory=list)

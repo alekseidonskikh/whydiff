@@ -63,11 +63,17 @@ def render_text(result: DiffResult) -> str:
         else:
             add("         counts and diagnoses cover inspected segments only; may be biased")
 
-    if result.removed or result.added or result.changed:
+    if result.removed or result.added or result.changed or result.duplicated:
         add("")
         add(f"removed  {result.removed:,}   (in source only)")
         add(f"added    {result.added:,}   (in target only)")
         add(f"changed  {result.changed:,}")
+        if result.duplicated:
+            add(f"duplicated {result.duplicated:,}   (extra copies of matching rows)")
+            add(
+                f"         source: {result.duplicated_source:,}; "
+                f"target: {result.duplicated_target:,}"
+            )
         for cc in result.column_changes:
             add(f"         {cc.column}: {_rows(cc.rows_changed)}")
     for label, n in (
@@ -75,7 +81,17 @@ def render_text(result: DiffResult) -> str:
         ("target", result.duplicate_keys_target),
     ):
         if n:
-            add(f"warning  {n:,} duplicate keys in {label}; results for them are approximate")
+            add(f"warning  {n:,} duplicate keys in inspected {label} segments")
+
+    if result.paired_duplicate_rows:
+        add("         remaining rows at repeated keys paired in sorted order, not update history")
+        add("         value-pattern diagnoses omit ambiguous pairs and residual rows")
+    for label, total in (
+        ("source", result.duplicate_key_rows_source_total),
+        ("target", result.duplicate_key_rows_target_total),
+    ):
+        if total is not None:
+            add(f"         {label}: {total:,} extra rows per native key across the filtered table")
 
     if result.diagnoses:
         add("")
@@ -99,6 +115,13 @@ def render_text(result: DiffResult) -> str:
                     for col in sm.changed_columns
                 )
                 add(f"  ~ {_key(sm)}  {diffs}")
+            elif sm.kind == "duplicated":
+                values = "; ".join(
+                    f"{col}: {_fmt(value)}"
+                    for col, value in (sm.source or {}).items()
+                    if col not in sm.key
+                )
+                add(f"  * {_key(sm)}  {values}  copies: {sm.source_count} -> {sm.target_count}")
             else:
                 add(f"  {'-' if sm.kind == 'removed' else '+'} {_key(sm)}")
 
