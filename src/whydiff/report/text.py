@@ -121,7 +121,15 @@ def render_text(result: DiffResult) -> str:
                     for col, value in (sm.source or sm.target or {}).items()
                     if col not in sm.key
                 )
-                surplus = f" ({sm.extra_copies:,} extra)" if sm.extra_copies is not None else ""
+                surplus = ""
+                if sm.extra_copies is not None:
+                    detail = f"{sm.extra_copies:,} extra"
+                    if sm.source_count is not None and sm.target_count is not None:
+                        # Multiplicities count exact rows, including copies paired as changed.
+                        paired = abs(sm.source_count - sm.target_count) - sm.extra_copies
+                        if paired > 0:
+                            detail = f"{paired:,} paired as changed, {detail}"
+                    surplus = f" ({detail})"
                 add(
                     f"  * {_key(sm)}  {values}  copies: {sm.source_count} -> {sm.target_count}"
                     f"{surplus}"
