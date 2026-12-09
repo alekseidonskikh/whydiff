@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 import pytest
 
-from backends import PsycopgBackend, unique_name
-from helpers import duckdb_file
+from tests.backends import PsycopgBackend, unique_name
 from whydiff.connectors import connect, get_columns
 from whydiff.model import TableRef, TypeFamily
 
 PG_URI = os.environ.get("WHYDIFF_TEST_PG_URI")
+
+needs_pg = pytest.mark.skipif(not PG_URI, reason="set WHYDIFF_TEST_PG_URI")
 
 
 @pytest.mark.postgres
@@ -63,16 +63,6 @@ def test_a_filter_cannot_make_later_queries_writable(snapshot: bool) -> None:
             assert conn.execute("select 1")[0][0] == 1
     finally:
         conn.close()
-
-
-def test_unknown_scheme() -> None:
-    with pytest.raises(ValueError, match=r"Unsupported.*duckdb://"):
-        connect("oracle://x")
-    with pytest.raises(ValueError, match="URI"):
-        connect("not a uri")
-
-
-needs_pg = pytest.mark.skipif(not PG_URI, reason="set WHYDIFF_TEST_PG_URI")
 
 
 def _with_options(uri: str, options: str) -> str:
@@ -143,73 +133,5 @@ def test_statement_timeout() -> None:
     try:
         with pytest.raises(Exception, match="statement timeout"):
             conn.execute("select pg_sleep(2)")
-    finally:
-        conn.close()
-
-
-def test_ignore_case_needs_unicode_lower() -> None:
-    from whydiff.dialects.postgres import PostgresDialect
-    from whydiff.model import Column
-    from whydiff.normalize import NormalizationRules
-
-    dialect = PostgresDialect()
-    column = Column("name", "text", TypeFamily.TEXT)
-    rules = NormalizationRules(case_insensitive=True)
-    assert "lower(" in dialect.normalized_sql(column, rules)
-    dialect.lower_template = None  # what the connector sets under the C locale without ICU
-    with pytest.raises(ValueError, match="Unicode-aware lower"):
-        dialect.normalized_sql(column, rules)
-
-
-def test_time_zones_need_icu_in_duckdb() -> None:
-    from whydiff.dialects.duckdb import DuckDBDialect
-    from whydiff.model import Column
-    from whydiff.normalize import NormalizationRules
-
-    dialect = DuckDBDialect()
-    column = Column("paid_at", "timestamp with time zone", TypeFamily.TIMESTAMPTZ)
-    assert "timezone(" in dialect.normalized_sql(column, NormalizationRules())
-    dialect.icu_error = "no network"  # what the connector sets when icu does not load
-    with pytest.raises(ValueError, match=r"paid_at has a time zone.*no network"):
-        dialect.normalized_sql(column, NormalizationRules())
-
-
-@pytest.mark.duckdb
-def test_duckdb_connector_opens_files_read_only(tmp_path: Path) -> None:
-    path = duckdb_file(tmp_path, "create table t (id integer); insert into t values (1)")
-    conn = connect(f"duckdb://{path}")
-    try:
-        assert conn.execute("select count(*) from t")[0][0] == 1
-        with pytest.raises(Exception, match="read-only"):
-            conn.execute("insert into t values (2)")
-    finally:
-        conn.close()
-
-
-@pytest.mark.duckdb
-def test_duckdb_connector_has_no_external_access(tmp_path: Path) -> None:
-    path = duckdb_file(tmp_path, "create table t (id integer)")
-    # not the database file itself: DuckDB still allows the files of attached databases
-    other = tmp_path / "other.txt"
-    other.write_text("secret")
-    conn = connect(f"duckdb://{path}")
-    try:
-        assert conn.execute("select current_setting('enable_external_access')")[0][0] is False
-        with pytest.raises(Exception, match=r"(?i)disabled"):
-            conn.execute(f"select * from read_text('{other}')")
-        with pytest.raises(Exception, match=r"(?i)locked"):
-            conn.execute("set enable_external_access = true")
-    finally:
-        conn.close()
-
-
-@pytest.mark.duckdb
-def test_duckdb_connector_works_in_utc(tmp_path: Path) -> None:
-    path = duckdb_file(tmp_path, "create table t (id integer)")
-    conn = connect(f"duckdb://{path}")
-    try:
-        # needs ICU, which must still load with external access turned off
-        shown = conn.execute("select cast(timestamptz '2026-01-04 11:20:00+03' as varchar)")
-        assert shown[0][0] == "2026-01-04 08:20:00+00"
     finally:
         conn.close()

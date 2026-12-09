@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from helpers import ROWS, create_typed_table
+from tests.helpers import ROWS, create_typed_table
 from whydiff.connectors import get_columns
 from whydiff.model import TableRef
 from whydiff.normalize import NormalizationRules, normalize_value, row_hash

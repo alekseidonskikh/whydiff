@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from backends import DuckDBBackend, postgres_backend
+from tests.backends import DuckDBBackend, postgres_backend
 
 HAS_DUCKDB = importlib.util.find_spec("duckdb") is not None
 

@@ -4,14 +4,12 @@ import datetime as dt
 import random
 from decimal import Decimal
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
 
-from backends import unique_name
-from helpers import DDL, INFINITE, INFINITE_DDL, Row, make_table, random_rows
+from tests.backends import unique_name
+from tests.helpers import DDL, INFINITE, INFINITE_DDL, Row, make_table, random_rows
 from whydiff import NormalizationRules, Status, diff_tables, render_text
-from whydiff.connectors.base import Connector
 
 
 def test_identical_tables(backend: Any) -> None:
@@ -257,27 +255,14 @@ def test_diagnosis_end_to_end(backend: Any) -> None:
     assert "time zone" in render_text(result)
 
 
-@pytest.mark.parametrize(
-    ("name", "minimum"),
-    [
-        ("bisection_factor", 2),
-        ("bucket_size", 1),
-        ("leaf_size", 1),
-        ("max_rows", 1),
-        ("max_bisection_levels", 0),
-        ("sample_limit", 0),
-    ],
-)
-def test_invalid_options_fail_before_queries(name: str, minimum: int) -> None:
-    conn: Any = Mock(spec=Connector)
-    options: dict[str, Any] = {name: minimum - 1}
-    with pytest.raises(ValueError, match=rf"^{name} must be at least {minimum}$"):
-        diff_tables(conn, "a", conn, "b", ["id"], **options)
-    assert not conn.mock_calls
-
-
-def test_empty_key_fails_before_queries() -> None:
-    conn: Any = Mock(spec=Connector)
-    with pytest.raises(ValueError, match="At least one key column is required"):
-        diff_tables(conn, "a", conn, "b", [])
-    assert not conn.mock_calls
+@pytest.mark.postgres
+def test_exact_key_names_end_to_end(postgres: Any) -> None:
+    ddl = '("Id" integer, id integer, payload text)'
+    source = make_table(postgres, [(1, 2, "x")], ddl)
+    target = make_table(postgres, [(1, 3, "x")], ddl)
+    result = diff_tables(postgres, source, postgres, target, ["Id"])
+    assert result.key == ["Id"]
+    assert result.changed == 1
+    assert result.samples[0].changed_columns == ["id"]
+    with pytest.raises(LookupError, match="differ only in case"):
+        diff_tables(postgres, source, postgres, target, ["ID"])

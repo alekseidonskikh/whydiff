@@ -11,7 +11,8 @@ from typing import Any
 
 import pytest
 
-from backends import unique_name
+from tests.backends import unique_name
+from whydiff.report.models import DiffResult
 
 Row = tuple[int, str | None, Decimal | None, dt.datetime | None, bool | None]
 DDL = "(id integer, name text, amount numeric(12,2), created_at timestamp, active boolean)"
@@ -127,3 +128,13 @@ def duckdb_file(tmp_path: Path, sql: str) -> str:
     conn.execute(sql)
     conn.close()
     return str(path)
+
+
+def _totals(result: DiffResult) -> tuple[int, int, int, int, int]:
+    return (
+        result.removed,
+        result.added,
+        result.changed,
+        result.duplicated_source,
+        result.duplicated_target,
+    )
