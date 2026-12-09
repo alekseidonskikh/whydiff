@@ -8,7 +8,7 @@ import pytest
 
 from whydiff.engine.diff import _Segment, _select_segments, _Side, diff_tables
 from whydiff.log import redact
-from whydiff.model import Column, TableRef, TypeFamily
+from whydiff.model import TableRef
 from whydiff.normalize.rules import NormalizationRules
 from whydiff.report.models import BucketStats, DiffResult, RowCounts, SchemaDiff, Status
 from whydiff.report.text import render_text
