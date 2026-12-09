@@ -26,6 +26,8 @@ class TypeFamily(StrEnum):
 
 TIMESTAMP_FAMILIES = (TypeFamily.TIMESTAMP, TypeFamily.TIMESTAMPTZ)
 
+Row = tuple[str | None, ...]
+
 
 @dataclass(frozen=True)
 class Column:

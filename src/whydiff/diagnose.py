@@ -35,18 +35,17 @@ from functools import partial
 
 from whydiff import defaults
 from whydiff.log import get_logger
-from whydiff.model import TypeFamily
+from whydiff.model import TIMESTAMP_FAMILIES, TypeFamily
+from whydiff.model import Row as Row
 from whydiff.normalize.reference import round_sig, sci_digits
 from whydiff.report.models import Diagnosis
 
 log = get_logger("diagnose")
 
-Row = tuple[str | None, ...]
 Pair = tuple[str | None, str | None]
 
 _NUMERIC = (TypeFamily.INTEGER, TypeFamily.DECIMAL, TypeFamily.FLOAT)
-_TIME = (TypeFamily.TIMESTAMP, TypeFamily.TIMESTAMPTZ)
-_ORDERED = (*_NUMERIC, *_TIME, TypeFamily.DATE)
+_ORDERED = (*_NUMERIC, *TIMESTAMP_FAMILIES, TypeFamily.DATE)
 
 
 @dataclass(frozen=True)
@@ -141,7 +140,7 @@ def _try(check: Check, pairs: list[Pair], min_share: float) -> Diagnosis | None:
 
 def _checks_for(family: TypeFamily) -> list[Check]:
     common: list[Check] = [_empty_vs_null, _set_to_null, _filled_from_null]
-    if family in _TIME:
+    if family in TIMESTAMP_FAMILIES:
         return [*common, _time_precision, _time_shift]
     if family is TypeFamily.DATE:
         return [*common, _date_shift]
@@ -475,7 +474,8 @@ def _number(value: str | None, family: TypeFamily) -> float | None:
         if family in _NUMERIC:
             number = float(value)
             return number if math.isfinite(number) else None
-        if family in _TIME:  # normalized timestamps are UTC or naive; either way, compare as UTC
+        # Normalized timestamps are UTC or naive; either way, compare as UTC.
+        if family in TIMESTAMP_FAMILIES:
             return _ts(value).replace(tzinfo=dt.UTC).timestamp()
         if family is TypeFamily.DATE:
             return float(dt.date.fromisoformat(value).toordinal())
