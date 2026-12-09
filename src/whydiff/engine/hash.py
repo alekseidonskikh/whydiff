@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import partial
 
 from whydiff import defaults
+from whydiff.connectors.base import Connector
 from whydiff.constants import HASH_SPACE
 from whydiff.engine.parallel import _both
 from whydiff.engine.segments import _differing, _Segment, _select_segments
@@ -22,6 +23,8 @@ def _hash_diff(
     tgt: _Side,
     rules: NormalizationRules,
     *,
+    parallel: bool,
+    conns: tuple[Connector, Connector],
     buckets: int,
     leaf_size: int,
     bisection_factor: int,
@@ -30,9 +33,7 @@ def _hash_diff(
     max_rows: int,
 ) -> tuple[list[Row], list[Row], BucketStats]:
     """Return rows from complete selected segments and their coverage statistics."""
-    parallel = src.conn is not tgt.conn
-    conns = (src.conn, tgt.conn)
-    # 3. bucket checksums
+    # bucket checksums
     first = _differing(
         buckets,
         *_both(
@@ -49,7 +50,7 @@ def _hash_diff(
         f"{sum(seg.size for seg in first):,}",
     )
 
-    # 4. bisection
+    # bisection
     leaves: list[_Segment] = []
     current, modulus, levels = first, buckets, 0
     isolating = True  # did the last split leave most children equal?
@@ -98,7 +99,7 @@ def _hash_diff(
             f"{sum(seg.size for seg in current):,}",
         )
 
-    # 5. download within the row budget
+    # download within the row budget
     selected = _select_segments(leaves, max_rows)
     truncated = len(selected) < len(leaves)
     smallest = min((seg.size for seg in leaves), default=None)
