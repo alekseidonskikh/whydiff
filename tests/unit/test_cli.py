@@ -128,3 +128,26 @@ def test_cli_names_the_flag_of_a_bad_value(capsys: pytest.CaptureFixture[str]) -
     assert code == 2
     assert err.startswith("whydiff: error: --timestamp-precision: ")
     assert "pydantic" not in err
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(None, 0), ("", 0), ("invalid", 0), ("0", 0), ("1", 1), ("2", 2)]
+)
+def test_verbosity_from_environment(
+    value: str | None, expected: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if value is None:
+        monkeypatch.delenv("WHYDIFF_VERBOSITY", raising=False)
+    else:
+        monkeypatch.setenv("WHYDIFF_VERBOSITY", value)
+    args = cli._parser().parse_args(["diff", "duckdb://", "a", "duckdb://", "b", "-k", "id"])
+    assert cli._verbosity(args) == expected
+
+
+@pytest.mark.parametrize(("flag", "expected"), [("-q", -1), ("-v", 1), ("-vv", 2)])
+def test_verbosity_flags_override_environment(
+    flag: str, expected: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WHYDIFF_VERBOSITY", "3")
+    args = cli._parser().parse_args(["diff", "duckdb://", "a", "duckdb://", "b", "-k", "id", flag])
+    assert cli._verbosity(args) == expected

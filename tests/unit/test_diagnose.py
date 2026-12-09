@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import random
 from collections.abc import Sequence
+from unittest.mock import Mock
 
 import pytest
 
@@ -204,3 +206,35 @@ def test_too_few_rows_for_concentration(n: int) -> None:
         Affected(changed=[], removed=rows_affected, added=[], unchanged=rows[n:]),
     )
     assert found == []
+
+
+def test_subsecond_time_shift() -> None:
+    found = run(F.TIMESTAMP, [(ts(h, micro="123456"), ts(h, micro="123457")) for h in range(5)])
+    assert kinds(found) == ["time_shift"]
+    assert "+00:00:00.000001" in found[0].message
+
+
+def test_bad_timestamp_does_not_hide_other_findings(caplog: pytest.LogCaptureFixture) -> None:
+    rows = Affected(
+        changed=[
+            (("1", "infinity", "a"), ("1", "-infinity", "A")),
+            (("2", "bad timestamp", "b"), ("2", "another bad timestamp", "B")),
+        ],
+        removed=[],
+        added=[],
+        unchanged=[],
+    )
+    with caplog.at_level(logging.DEBUG, logger="whydiff.diagnose"):
+        found = diagnose(NAMES, [F.INTEGER, F.TIMESTAMP, F.TEXT], 1, rows)
+    assert [(d.kind, d.column) for d in found] == [("case", "status")]
+    assert "diagnosis skipped: _time_shift" in caplog.text
+
+
+def test_failed_structural_check_does_not_hide_value_findings(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("whydiff.diagnose._swapped", Mock(side_effect=RuntimeError("check failed")))
+    with caplog.at_level(logging.DEBUG, logger="whydiff.diagnose"):
+        found = run(F.TEXT, [("a", "A"), ("b", "B")])
+    assert kinds(found) == ["case"]
+    assert "diagnosis skipped: swapped columns" in caplog.text
