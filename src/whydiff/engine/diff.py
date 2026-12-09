@@ -20,24 +20,25 @@ import datetime as dt
 import math
 import time
 from collections import Counter
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 from functools import partial
 from itertools import pairwise
-from typing import Any, TypeVar
+from typing import Any
 
 from whydiff import defaults
-from whydiff.connectors.base import Connector, get_columns, resolve_table, run_query
-from whydiff.constants import CHECKSUM_MODULUS, HASH_SPACE, IDS_PER_QUERY, MAX_BUCKETS
+from whydiff.connectors.base import Connector, get_columns, resolve_table
+from whydiff.constants import MAX_BUCKETS
 from whydiff.diagnose import Affected, diagnose
 from whydiff.dialects.base import check_filter
+from whydiff.engine.hash import _hash_diff
 from whydiff.engine.parallel import _both
 from whydiff.engine.schema import _diagnosis_family, _prepare_schema
+from whydiff.engine.side import _Side
 from whydiff.log import get_logger
-from whydiff.model import TIMESTAMP_FAMILIES, Column, TableRef, TypeFamily
+from whydiff.model import TIMESTAMP_FAMILIES, TableRef, TypeFamily
+from whydiff.model import Row as Row
 from whydiff.normalize.rules import NormalizationRules
 from whydiff.report.models import (
-    BucketStats,
     ColumnChange,
     Diagnosis,
     DiffResult,
@@ -48,136 +49,7 @@ from whydiff.report.models import (
 
 log = get_logger("engine")
 
-T = TypeVar("T")
-Row = tuple[str | None, ...]
 _RowGroup = Row | Counter[Row]
-
-
-def _chunks(items: Sequence[T], size: int) -> Iterable[Sequence[T]]:
-    for i in range(0, len(items), size):
-        yield items[i : i + size]
-
-
-@dataclass(frozen=True)
-class _Side:
-    """One table to compare, with its columns resolved and harmonized."""
-
-    name: str  # "source" or "target", for logs
-    conn: Connector
-    table: TableRef
-    keys: list[Column]
-    columns: list[Column]  # keys + compared values, for checksums
-    values: list[Column]  # compared values only, for downloaded rows
-    where: str | None
-
-    def checksums(
-        self, rules: NormalizationRules, modulus: int, parent: tuple[int, Sequence[int]] | None
-    ) -> dict[int, tuple[int, int]]:
-        d = self.conn.dialect
-        result: dict[int, tuple[int, int]] = {}
-        parents: Iterable[tuple[int, Sequence[int]] | None] = (
-            [None]
-            if parent is None
-            else [(parent[0], ids) for ids in _chunks(parent[1], IDS_PER_QUERY)]
-        )
-        for p in parents:
-            sql = d.segment_checksums_query(
-                self.table, self.keys, self.columns, rules, modulus, self.where, p
-            )
-            rows = run_query(self.conn, sql, f"{self.name} checksums % {modulus}")
-            result.update({int(b): (int(n), int(h) % CHECKSUM_MODULUS) for b, n, h in rows})
-        return result
-
-    def duplicate_key_rows(self) -> int:
-        """Extra rows per native key over the filtered table, including NULL keys."""
-        d = self.conn.dialect
-        keys = ", ".join(d.quote_ident(c.name) for c in self.keys)
-        where = f" where ({self.where})" if self.where else ""
-        sql = (
-            f"select coalesce(sum(n - 1), 0) from (select count(*) as n "
-            f"from {d.table_sql(self.table)}{where} group by {keys}) grouped"
-        )
-        return int(run_query(self.conn, sql, f"{self.name} duplicate key rows")[0][0])
-
-    def rows(self, rules: NormalizationRules, segments: Sequence[_Segment]) -> list[Row]:
-        d = self.conn.dialect
-        by_modulus: dict[int, list[_Segment]] = {}
-        for seg in segments:
-            by_modulus.setdefault(seg.modulus, []).append(seg)
-        rows: list[Row] = []
-        for modulus, group in sorted(by_modulus.items()):
-            for chunk in _chunks(group, IDS_PER_QUERY):
-                ids = [seg.id for seg in chunk]
-                expected = sum(
-                    seg.source_size if self.name == "source" else seg.target_size for seg in chunk
-                )
-                sql = d.segment_rows_query(
-                    self.table, self.keys, self.values, rules, modulus, ids, self.where
-                )
-                label = f"{self.name} rows % {modulus}"
-                fetched: Sequence[Sequence[Any]]
-                if expected == 0:
-                    # LIMIT 0 would hide a newly inserted row. Fetch only a count.
-                    count_sql = f"select count(*) from ({sql} limit 1) bounded"
-                    count = run_query(self.conn, count_sql, label)
-                    changed = int(count[0][0]) != 0
-                    fetched = []
-                else:
-                    # Count one extra row in the database without downloading it.
-                    sql = (
-                        "select bounded.*, count(*) over () "
-                        f"from ({sql} limit {expected + 1}) bounded limit {expected}"
-                    )
-                    fetched = run_query(self.conn, sql, label)
-                    changed = len(fetched) != expected or (
-                        bool(fetched) and int(fetched[0][-1]) != expected
-                    )
-                if changed:
-                    raise RuntimeError(
-                        f"{self.name} row count changed since checksums; "
-                        "the table may have changed or the filter may be non-deterministic. "
-                        "Use a consistent snapshot (without --no-snapshot) and a stable filter"
-                    )
-                rows.extend(tuple(None if v is None else str(v) for v in r[:-1]) for r in fetched)
-        return rows
-
-
-@dataclass(frozen=True)
-class _Segment:
-    """Rows whose ``key_hash % modulus == id``."""
-
-    modulus: int
-    id: int
-    source_size: int
-    target_size: int
-
-    @property
-    def size(self) -> int:
-        return max(self.source_size, self.target_size)
-
-
-def _differing(
-    modulus: int, a: dict[int, tuple[int, int]], b: dict[int, tuple[int, int]]
-) -> list[_Segment]:
-    empty = (0, 0)
-    return [
-        _Segment(modulus, s, a.get(s, empty)[0], b.get(s, empty)[0])
-        for s in sorted(a.keys() | b.keys())
-        if a.get(s, empty) != b.get(s, empty)
-    ]
-
-
-def _select_segments(segments: Sequence[_Segment], max_rows: int) -> list[_Segment]:
-    """Only download complete segments within the budget on each side."""
-    selected: list[_Segment] = []
-    source_budget = target_budget = 0
-    for seg in segments:
-        if source_budget + seg.source_size > max_rows or target_budget + seg.target_size > max_rows:
-            continue
-        selected.append(seg)
-        source_budget += seg.source_size
-        target_budget += seg.target_size
-    return selected
 
 
 def diff_tables(
@@ -290,12 +162,7 @@ def diff_tables(
 
     # 2. counts
     sd, td = source.dialect, target.dialect
-    n_src, n_tgt = _both(
-        parallel,
-        lambda: int(run_query(source, sd.count_query(src_ref, where), "source count")[0][0]),
-        lambda: int(run_query(target, td.count_query(tgt_ref, tgt_where), "target count")[0][0]),
-        conns,
-    )
+    n_src, n_tgt = _both(parallel, src.count, tgt.count, conns)
     buckets = max(1, min(MAX_BUCKETS, math.ceil(max(n_src, n_tgt) / bucket_size)))
     log.info("rows: %s in source, %s in target", f"{n_src:,}", f"{n_tgt:,}")
 
@@ -306,99 +173,18 @@ def diff_tables(
             parallel, src.duplicate_key_rows, tgt.duplicate_key_rows, conns
         )
 
-    # 3. bucket checksums
-    first = _differing(
-        buckets,
-        *_both(
-            parallel,
-            lambda: src.checksums(rules, buckets, None),
-            lambda: tgt.checksums(rules, buckets, None),
-            conns,
-        ),
+    rows_src, rows_tgt, stats = _hash_diff(
+        src,
+        tgt,
+        rules,
+        buckets=buckets,
+        leaf_size=leaf_size,
+        bisection_factor=bisection_factor,
+        bisection_threshold=bisection_threshold,
+        max_bisection_levels=max_bisection_levels,
+        max_rows=max_rows,
     )
-    log.info(
-        "pass 1: %s of %s buckets differ (%s rows)",
-        f"{len(first):,}",
-        f"{buckets:,}",
-        f"{sum(seg.size for seg in first):,}",
-    )
-
-    # 4. bisection
-    leaves: list[_Segment] = []
-    current, modulus, levels = first, buckets, 0
-    isolating = True  # did the last split leave most children equal?
-    while current:
-        large = [seg for seg in current if seg.size > leaf_size]
-        leaves.extend(seg for seg in current if seg.size <= leaf_size)
-        large_rows = sum(seg.size for seg in large)
-        stop = (
-            "no segment above leaf size"
-            if not large
-            else f"level limit {max_bisection_levels} reached"
-            if levels >= max_bisection_levels
-            else "hash space exhausted"
-            if modulus * bisection_factor > HASH_SPACE
-            else "most children of the last split still differ"
-            if not isolating
-            else f"{large_rows:,} rows to fetch, not above threshold {bisection_threshold:,}"
-            if large_rows <= bisection_threshold
-            else None
-        )
-        if stop:
-            leaves.extend(large)
-            if large or levels:
-                log.info("bisection stops: %s", stop)
-            break
-        parent = (modulus, [seg.id for seg in large])
-        modulus *= bisection_factor
-        current = _differing(
-            modulus,
-            *_both(
-                parallel,
-                partial(src.checksums, rules, modulus, parent),
-                partial(tgt.checksums, rules, modulus, parent),
-                conns,
-            ),
-        )
-        levels += 1
-        children = len(large) * bisection_factor
-        isolating = len(current) <= children * defaults.BISECTION_MAX_DIFFERING_SHARE
-        log.info(
-            "bisection level %d: %s segments split into %s, %s differ (%s rows)",
-            levels,
-            f"{len(large):,}",
-            f"{len(large) * bisection_factor:,}",
-            f"{len(current):,}",
-            f"{sum(seg.size for seg in current):,}",
-        )
-
-    # 5. download within the row budget, then compare row by row
-    selected = _select_segments(leaves, max_rows)
-    truncated = len(selected) < len(leaves)
-    smallest = min((seg.size for seg in leaves), default=None)
-    if truncated:
-        log.warning(
-            "row budget of %s rows reached: inspecting %s of %s differing segments",
-            f"{max_rows:,}",
-            f"{len(selected):,}",
-            f"{len(leaves):,}",
-        )
-        if not selected:
-            log.warning(
-                "no differing segments inspected; increase --max-rows to at least %s",
-                smallest,
-            )
-        else:
-            log.warning("counts and diagnoses cover inspected segments only; may be biased")
-    rows_src, rows_tgt = _both(
-        parallel, lambda: src.rows(rules, selected), lambda: tgt.rows(rules, selected), conns
-    )
-    if selected:
-        log.info(
-            "fetched %s rows from %s segments",
-            f"{len(rows_src) + len(rows_tgt):,}",
-            f"{len(selected):,}",
-        )
+    truncated = stats.inspected < stats.segments
 
     result = DiffResult(
         status=Status.IDENTICAL,
@@ -412,27 +198,20 @@ def diff_tables(
         counts=RowCounts(source=n_src, target=n_tgt),
         duplicate_key_rows_source_total=duplicate_src,
         duplicate_key_rows_target_total=duplicate_tgt,
-        buckets=BucketStats(
-            total=buckets,
-            differing=len(first),
-            bisection_levels=levels,
-            segments=len(leaves),
-            inspected=len(selected),
-            rows_downloaded=len(rows_src) + len(rows_tgt),
-            row_budget=max_rows,
-            smallest_differing_segment=smallest,
-        ),
+        buckets=stats,
         truncated=truncated,
-        row_comparison=("partial" if selected else "not_inspected") if truncated else "complete",
+        row_comparison=(
+            ("partial" if stats.inspected else "not_inspected") if truncated else "complete"
+        ),
     )
     names = [p.name for p in compared]
-    if selected:
+    if stats.inspected:
         families = [_diagnosis_family(p) for p in compared]
         affected = _compare_rows(
             result, rows_src, rows_tgt, len(keys), names, sample_limit, families
         )
         result.diagnoses.extend(diagnose(names, families, len(keys), affected))
-    if first or n_src != n_tgt or schema.differs:
+    if stats.differing or n_src != n_tgt or schema.differs:
         result.status = Status.DIFFERENT
     result.elapsed_seconds = round(time.perf_counter() - started, 3)
     for label, n in (
@@ -443,7 +222,7 @@ def diff_tables(
             log.warning("%s duplicate keys in inspected %s segments", f"{n:,}", label)
     for d in result.diagnoses:
         log.info("diagnosis: %s%s", f"{d.column}: " if d.column else "", d.message)
-    if truncated and not selected:
+    if truncated and not stats.inspected:
         log.info("%s: no rows inspected in %.2fs", result.status.value, result.elapsed_seconds)
     else:
         log.info(

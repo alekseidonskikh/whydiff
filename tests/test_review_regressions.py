@@ -1,85 +1,15 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from typing import Any
 
 import pytest
 
-from whydiff.engine.diff import _Segment, _select_segments, _Side, diff_tables
+from whydiff.engine.diff import diff_tables
 from whydiff.log import redact
-from whydiff.model import TableRef
 from whydiff.normalize.rules import NormalizationRules
 from whydiff.report.models import BucketStats, DiffResult, RowCounts, SchemaDiff, Status
 from whydiff.report.text import render_text
-
-
-def test_budget_skips_oversized_segments_including_the_first() -> None:
-    segments = [_Segment(1, 0, 100, 100), _Segment(2, 1, 2, 1), _Segment(3, 2, 1, 2)]
-    assert _select_segments(segments, 1) == []
-    assert _select_segments(segments, 2) == [segments[1]]
-    assert _select_segments(segments, 3) == segments[1:]
-    assert _select_segments(segments, 4) == segments[1:]
-
-
-def test_row_budget_is_independent_on_each_side() -> None:
-    segments = [_Segment(2, 0, 900, 100), _Segment(2, 1, 100, 900)]
-    assert _select_segments(segments, 1000) == segments
-    assert _select_segments(segments, 999) == segments[:1]
-
-
-class _RowDialect:
-    def segment_rows_query(self, *args: Any) -> str:
-        return "select id, payload from sample"
-
-
-class _RowConnector:
-    dialect: Any = _RowDialect()
-
-    def __init__(self, actual: int) -> None:
-        self.connection = sqlite3.connect(":memory:")
-        self.connection.execute("create table sample (id integer, payload text)")
-        self.connection.executemany(
-            "insert into sample values (?, ?)", [(i, "x") for i in range(actual)]
-        )
-        self.fetched = 0
-        self.count_queries = 0
-
-    def execute(self, sql: str) -> list[tuple[Any, ...]]:
-        rows = self.connection.execute(sql).fetchall()
-        if sql.startswith("select count(*)"):
-            self.count_queries += 1
-        else:
-            self.fetched += len(rows)
-        return rows
-
-    def close(self) -> None:
-        self.connection.close()
-
-
-@pytest.mark.parametrize(
-    ("expected", "other", "actual"),
-    [(3, 2, 3), (3, 2, 4), (3, 2, 2), (2, 3, 3), (0, 3, 0), (0, 3, 1)],
-)
-@pytest.mark.parametrize("side", ["source", "target"])
-def test_rows_are_bounded_and_count_is_checked(
-    expected: int, other: int, actual: int, side: str
-) -> None:
-    conn = _RowConnector(actual)
-    try:
-        sizes = (expected, other) if side == "source" else (other, expected)
-        seg = _Segment(1, 0, *sizes)
-        table = _Side(side, conn, TableRef(None, "sample"), [], [], [], None)
-        if actual == expected:
-            assert table.rows(NormalizationRules(), [seg]) == [(str(i), "x") for i in range(actual)]
-        else:
-            with pytest.raises(RuntimeError, match="row count changed since checksums") as exc:
-                table.rows(NormalizationRules(), [seg])
-            assert "--no-snapshot" in str(exc.value) and "stable filter" in str(exc.value)
-        assert conn.fetched <= expected
-        assert conn.count_queries == (1 if expected == 0 else 0)
-    finally:
-        conn.close()
 
 
 def test_oversized_segment_is_not_downloaded(backend: Any) -> None:

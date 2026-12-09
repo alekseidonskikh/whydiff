@@ -36,12 +36,12 @@ from functools import partial
 from whydiff import defaults
 from whydiff.log import get_logger
 from whydiff.model import TIMESTAMP_FAMILIES, TypeFamily
+from whydiff.model import Row as Row
 from whydiff.normalize.reference import round_sig, sci_digits
 from whydiff.report.models import Diagnosis
 
 log = get_logger("diagnose")
 
-Row = tuple[str | None, ...]
 Pair = tuple[str | None, str | None]
 
 _NUMERIC = (TypeFamily.INTEGER, TypeFamily.DECIMAL, TypeFamily.FLOAT)
