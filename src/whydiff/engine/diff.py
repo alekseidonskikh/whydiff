@@ -161,7 +161,6 @@ def diff_tables(
     )
 
     # 2. counts
-    sd, td = source.dialect, target.dialect
     n_src, n_tgt = _both(parallel, src.count, tgt.count, conns)
     buckets = max(1, min(MAX_BUCKETS, math.ceil(max(n_src, n_tgt) / bucket_size)))
     log.info("rows: %s in source, %s in target", f"{n_src:,}", f"{n_tgt:,}")
@@ -177,6 +176,8 @@ def diff_tables(
         src,
         tgt,
         rules,
+        parallel=parallel,
+        conns=conns,
         buckets=buckets,
         leaf_size=leaf_size,
         bisection_factor=bisection_factor,
@@ -188,8 +189,8 @@ def diff_tables(
 
     result = DiffResult(
         status=Status.IDENTICAL,
-        source=f"{sd.name}:{src_ref}",
-        target=f"{td.name}:{tgt_ref}",
+        source=f"{source.dialect.name}:{src_ref}",
+        target=f"{target.dialect.name}:{tgt_ref}",
         key=[p.name for p in keys],
         where=where,
         target_where=target_where,
