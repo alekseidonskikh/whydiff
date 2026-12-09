@@ -5,11 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
-from whydiff.model import Column, TypeFamily
+from whydiff.model import TIMESTAMP_FAMILIES, Column, TypeFamily
 from whydiff.report.models import SchemaDiff, TypeMismatch
 
 _NUMERIC_RANK = {TypeFamily.INTEGER: 0, TypeFamily.DECIMAL: 1, TypeFamily.FLOAT: 2}
-_TIME = (TypeFamily.TIMESTAMP, TypeFamily.TIMESTAMPTZ)
 
 
 @dataclass(frozen=True)
@@ -50,7 +49,8 @@ def _diagnosis_family(pair: _Pair) -> TypeFamily:
     src, tgt = pair.source.family, pair.target.family
     if src is tgt:
         return src
-    if src in _TIME and tgt in _TIME:  # both normalize to the same text, timestamptz in UTC
+    # Both normalize to the same text, with timestamptz in UTC.
+    if src in TIMESTAMP_FAMILIES and tgt in TIMESTAMP_FAMILIES:
         return TypeFamily.TIMESTAMP
     return TypeFamily.OTHER
 
@@ -186,6 +186,7 @@ def _prepare_schema(
     columns: Sequence[str] | None,
     exclude: Sequence[str],
 ) -> tuple[list[_Pair], list[_Pair], SchemaDiff]:
+    """Return key pairs in key order, value pairs and the schema diff."""
     # key columns are always compared, so naming them in ``columns`` is harmless
     wanted = [*key, *columns] if columns else None
     all_pairs, schema = _match_columns(source, target, wanted, set(exclude), key=key)

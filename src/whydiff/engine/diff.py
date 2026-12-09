@@ -34,7 +34,7 @@ from whydiff.dialects.base import check_filter
 from whydiff.engine.parallel import _both
 from whydiff.engine.schema import _diagnosis_family, _prepare_schema
 from whydiff.log import get_logger
-from whydiff.model import Column, TableRef, TypeFamily
+from whydiff.model import TIMESTAMP_FAMILIES, Column, TableRef, TypeFamily
 from whydiff.normalize.rules import NormalizationRules
 from whydiff.report.models import (
     BucketStats,
@@ -47,8 +47,6 @@ from whydiff.report.models import (
 )
 
 log = get_logger("engine")
-
-_TIME = (TypeFamily.TIMESTAMP, TypeFamily.TIMESTAMPTZ)
 
 T = TypeVar("T")
 Row = tuple[str | None, ...]
@@ -493,7 +491,9 @@ def _row_order(row: Row) -> tuple[tuple[bool, str], ...]:
 def _interval_columns(rows: Counter[Row], families: Sequence[TypeFamily], n_keys: int) -> bool:
     """Only suggest versioned data if distinct rows have disjoint time intervals."""
     time_columns = [
-        i for i in range(n_keys, len(families)) if families[i] in (*_TIME, TypeFamily.DATE)
+        i
+        for i in range(n_keys, len(families))
+        if families[i] in (*TIMESTAMP_FAMILIES, TypeFamily.DATE)
     ]
     for start in time_columns:
         for end in time_columns:

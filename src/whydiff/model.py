@@ -24,6 +24,9 @@ class TypeFamily(StrEnum):
     OTHER = "other"
 
 
+TIMESTAMP_FAMILIES = (TypeFamily.TIMESTAMP, TypeFamily.TIMESTAMPTZ)
+
+
 @dataclass(frozen=True)
 class Column:
     name: str
