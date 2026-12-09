@@ -32,8 +32,8 @@ from whydiff.engine.rows import _compare_rows
 from whydiff.engine.schema import _diagnosis_family, _prepare_schema
 from whydiff.engine.side import _Side
 from whydiff.log import get_logger
-from whydiff.model import TableRef
 from whydiff.model import Row as Row
+from whydiff.model import TableRef
 from whydiff.normalize.rules import NormalizationRules
 from whydiff.report.models import DiffResult, RowCounts, Status
 
