@@ -30,6 +30,7 @@ jobs:
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
+      WHYDIFF_REQUIRE_BACKENDS: "1"
       WHYDIFF_TEST_PG_URI: postgresql://postgres:postgres@localhost:5432/postgres
     steps:
       # actions are pinned to commits, since a tag can be moved; Dependabot updates them

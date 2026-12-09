@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import pytest
 
-from whydiff.engine.schema import _diagnosis_family, _match_columns, _Pair, _prepare_schema
+from whydiff.engine.schema import (
+    _diagnosis_family,
+    _harmonize,
+    _match_columns,
+    _Pair,
+    _prepare_schema,
+)
 from whydiff.model import Column, TypeFamily
 
 
@@ -100,3 +106,27 @@ def test_prepare_schema_preserves_key_order_and_column_selection() -> None:
     assert [p.name for p in values] == ["value"]
     assert schema.compared_columns == ["value", "id", "region"]
     assert not schema.differs
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_float_precision_harmonization(reverse: bool) -> None:
+    single = Column("v", "real", TypeFamily.FLOAT, precision=24)
+    double = Column("v", "double precision", TypeFamily.FLOAT, precision=53)
+    source, target = (double, single) if reverse else (single, double)
+    left, right, differed = _harmonize(source, target)
+    assert differed
+    assert left.precision == right.precision == 24
+    assert (left.native_type, right.native_type) == (source.native_type, target.native_type)
+    assert (source.precision, target.precision) == ((53, 24) if reverse else (24, 53))
+
+
+def test_decimal_scale_difference_is_reported_without_rounding() -> None:
+    source = Column("v", "numeric(10,2)", TypeFamily.DECIMAL, scale=2)
+    target = Column("v", "numeric(10,4)", TypeFamily.DECIMAL, scale=4)
+    assert _harmonize(source, target) == (source, target, True)
+    pairs, schema = _match_columns([source], [target], None, set())
+    assert (pairs[0].source, pairs[0].target) == (source, target)
+    assert len(schema.type_mismatches) == 1
+    mismatch = schema.type_mismatches[0]
+    assert (mismatch.column, mismatch.compared_as) == ("v", "decimal")
+    assert (mismatch.source_type, mismatch.target_type) == (source.native_type, target.native_type)

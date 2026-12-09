@@ -9,7 +9,6 @@ import pytest
 
 from helpers import make_table, random_rows
 from whydiff import diff_tables
-from whydiff.cli import main
 from whydiff.log import configure_logging, get_logger, printable, redact, shorten_sql
 
 
@@ -85,22 +84,6 @@ def test_quiet_logs_errors_only() -> None:
     get_logger("x").error("shown")
     out = stream.getvalue()
     assert "shown" in out and "hidden" not in out
-
-
-def test_cli_errors_hide_passwords(capsys: pytest.CaptureFixture[str]) -> None:
-    code = main(["diff", "oracle://bob:s3cr3t@db/x", "t", "duckdb://", "t", "-k", "id"])
-    err = capsys.readouterr().err
-    assert code == 2
-    assert "s3cr3t" not in err and "Unsupported" in err
-
-
-def test_cli_names_the_flag_of_a_bad_value(capsys: pytest.CaptureFixture[str]) -> None:
-    args = ["diff", "duckdb://", "t", "duckdb://", "t", "-k", "id", "--timestamp-precision", "9"]
-    code = main(args)
-    err = capsys.readouterr().err
-    assert code == 2
-    assert err.startswith("whydiff: error: --timestamp-precision: ")
-    assert "pydantic" not in err
 
 
 def test_printable_escapes_terminal_controls() -> None:

@@ -67,6 +67,7 @@ packages = ["src/whydiff"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-rs --strict-markers"
 markers = [
     "postgres: needs a Postgres server (set WHYDIFF_TEST_PG_URI)",
     "duckdb: needs the duckdb package",

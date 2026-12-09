@@ -16,6 +16,8 @@ from whydiff import NormalizationRules, Status, diff_tables
 from whydiff.connectors import get_columns
 from whydiff.model import TableRef
 
+pytestmark = [pytest.mark.postgres, pytest.mark.duckdb]
+
 RULE_SETS = [
     NormalizationRules(),
     NormalizationRules(timestamp_precision=0, decimal_scale=1, float_digits=2, trim_strings=True),

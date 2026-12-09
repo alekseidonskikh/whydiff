@@ -6,12 +6,14 @@ from pathlib import Path
 import pytest
 
 from backends import PsycopgBackend, unique_name
+from helpers import duckdb_file
 from whydiff.connectors import connect, get_columns
 from whydiff.model import TableRef, TypeFamily
 
 PG_URI = os.environ.get("WHYDIFF_TEST_PG_URI")
 
 
+@pytest.mark.postgres
 @pytest.mark.skipif(not PG_URI, reason="set WHYDIFF_TEST_PG_URI to run Postgres connector tests")
 def test_postgres_connector_round_trip() -> None:
     assert PG_URI
@@ -25,6 +27,7 @@ def test_postgres_connector_round_trip() -> None:
         conn.close()
 
 
+@pytest.mark.postgres
 @pytest.mark.skipif(not PG_URI, reason="set WHYDIFF_TEST_PG_URI to run Postgres connector tests")
 def test_postgres_connector_is_read_only() -> None:
     assert PG_URI
@@ -45,6 +48,7 @@ def test_postgres_connector_is_read_only() -> None:
     assert exists[0][0] == 0
 
 
+@pytest.mark.postgres
 @pytest.mark.skipif(not PG_URI, reason="set WHYDIFF_TEST_PG_URI to run Postgres connector tests")
 @pytest.mark.parametrize("snapshot", [True, False], ids=["snapshot", "no-snapshot"])
 def test_a_filter_cannot_make_later_queries_writable(snapshot: bool) -> None:
@@ -78,6 +82,7 @@ def _with_options(uri: str, options: str) -> str:
     return f"{uri}{'&' if '?' in uri else '?'}options={quote(options)}"
 
 
+@pytest.mark.postgres
 @needs_pg
 def test_session_settings_override_the_users() -> None:
     assert PG_URI
@@ -91,6 +96,7 @@ def test_session_settings_override_the_users() -> None:
         conn.close()
 
 
+@pytest.mark.postgres
 @needs_pg
 def test_backslash_cannot_end_a_string_literal() -> None:
     assert PG_URI
@@ -104,6 +110,7 @@ def test_backslash_cannot_end_a_string_literal() -> None:
         conn.close()
 
 
+@pytest.mark.postgres
 @needs_pg
 def test_one_snapshot_for_the_whole_diff() -> None:
     assert PG_URI
@@ -128,6 +135,7 @@ def test_one_snapshot_for_the_whole_diff() -> None:
         writer.close()
 
 
+@pytest.mark.postgres
 @needs_pg
 def test_statement_timeout() -> None:
     assert PG_URI
@@ -166,17 +174,9 @@ def test_time_zones_need_icu_in_duckdb() -> None:
         dialect.normalized_sql(column, NormalizationRules())
 
 
-def _duckdb_file(tmp_path: Path, sql: str) -> str:
-    duckdb = pytest.importorskip("duckdb")
-    path = tmp_path / "test.duckdb"
-    conn = duckdb.connect(str(path))
-    conn.execute(sql)
-    conn.close()
-    return str(path)
-
-
+@pytest.mark.duckdb
 def test_duckdb_connector_opens_files_read_only(tmp_path: Path) -> None:
-    path = _duckdb_file(tmp_path, "create table t (id integer); insert into t values (1)")
+    path = duckdb_file(tmp_path, "create table t (id integer); insert into t values (1)")
     conn = connect(f"duckdb://{path}")
     try:
         assert conn.execute("select count(*) from t")[0][0] == 1
@@ -186,8 +186,9 @@ def test_duckdb_connector_opens_files_read_only(tmp_path: Path) -> None:
         conn.close()
 
 
+@pytest.mark.duckdb
 def test_duckdb_connector_has_no_external_access(tmp_path: Path) -> None:
-    path = _duckdb_file(tmp_path, "create table t (id integer)")
+    path = duckdb_file(tmp_path, "create table t (id integer)")
     # not the database file itself: DuckDB still allows the files of attached databases
     other = tmp_path / "other.txt"
     other.write_text("secret")
@@ -202,8 +203,9 @@ def test_duckdb_connector_has_no_external_access(tmp_path: Path) -> None:
         conn.close()
 
 
+@pytest.mark.duckdb
 def test_duckdb_connector_works_in_utc(tmp_path: Path) -> None:
-    path = _duckdb_file(tmp_path, "create table t (id integer)")
+    path = duckdb_file(tmp_path, "create table t (id integer)")
     conn = connect(f"duckdb://{path}")
     try:
         # needs ICU, which must still load with external access turned off

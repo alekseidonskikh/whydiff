@@ -333,6 +333,8 @@ def test_duplicate_count_does_not_override_row_budget(backend: Any) -> None:
     assert result.duplicate_key_rows_target_total == 0
 
 
+@pytest.mark.postgres
+@pytest.mark.duckdb
 def test_multiset_across_databases(postgres: Any, duckdb_backend: Any) -> None:
     ddl = "(id integer, region text, value text)"
     source = [(None, "x", "Ж"), (None, "x", "Ж"), (1, None, "a"), (1, None, "b")]
@@ -355,3 +357,55 @@ def test_multiset_across_databases(postgres: Any, duckdb_backend: Any) -> None:
         assert result.status is Status.DIFFERENT
         assert _totals(result) == expected
         assert result.duplicate_key_rows_source_total == result.duplicate_key_rows_target_total == 2
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "expected"),
+    [
+        (["a", "a"], ["b"], (0, 0, 1, 1, 0)),
+        (["a"], ["b", "b"], (0, 0, 1, 0, 1)),
+        (["a", "a"], ["b", "b", "b"], (0, 0, 2, 0, 1)),
+        (["a", "a", "b"], ["a", "b", "b", "b"], (0, 0, 0, 1, 2)),
+        (["a", "a"], [], (2, 0, 0, 0, 0)),
+        ([], ["a", "a"], (0, 2, 0, 0, 0)),
+        (["common", "y"], ["common", "Y"], (0, 0, 1, 0, 0)),
+    ],
+    ids=[
+        "source-extra-after-change",
+        "target-extra-after-change",
+        "multiple-pairs",
+        "shared-rows",
+        "missing-target-key",
+        "missing-source-key",
+        "shared-version",
+    ],
+)
+def test_multiset_contract_examples(
+    source: list[str], target: list[str], expected: tuple[int, int, int, int, int]
+) -> None:
+    result = _compare([("1", v) for v in source], [("1", v) for v in target])
+    assert _totals(result) == expected
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ambiguity_on_either_side(reverse: bool) -> None:
+    source: list[Row] = [("1", "a")]
+    target: list[Row] = [("1", "b"), ("1", "c")]
+    if reverse:
+        source, target = target, source
+    result = _compare([], [])
+    affected = _compare_rows(result, source, target, 1, _NAMES, 10, _FAMILIES)
+    assert _totals(result) == ((1, 0, 1, 0, 0) if reverse else (0, 1, 1, 0, 0))
+    assert result.paired_duplicate_rows == 1
+    assert not affected.changed and not affected.added and not affected.removed
+    assert "not update history" in render_text(result)
+
+
+def test_mixed_naive_and_aware_intervals_do_not_suggest_scd2() -> None:
+    names = ["id", "valid_from", "valid_to"]
+    families = [TypeFamily.INTEGER, TypeFamily.TIMESTAMP, TypeFamily.TIMESTAMP]
+    a = ("1", "2026-01-01T00:00:00", "2026-02-01T00:00:00")
+    b = ("1", "2026-02-01T00:00:00+00:00", "2026-03-01T00:00:00+00:00")
+    result = _compare([a, b], [a], names=names, families=families)
+    finding = next(d for d in result.diagnoses if d.kind == "duplicate_keys")
+    assert "--scd2" not in finding.message

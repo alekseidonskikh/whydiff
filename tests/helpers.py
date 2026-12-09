@@ -6,7 +6,10 @@ import datetime as dt
 import random
 from collections.abc import Sequence
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
+
+import pytest
 
 from backends import unique_name
 
@@ -115,3 +118,12 @@ def create_typed_table(conn: Any) -> str:
     values = ", ".join("(" + ", ".join(_typed_literal(v) for v in r) + ")" for r in ROWS)
     conn.execute(f"insert into {name} values {values}")
     return name
+
+
+def duckdb_file(tmp_path: Path, sql: str) -> str:
+    duckdb = pytest.importorskip("duckdb")
+    path = tmp_path / "test.duckdb"
+    conn = duckdb.connect(str(path))
+    conn.execute(sql)
+    conn.close()
+    return str(path)

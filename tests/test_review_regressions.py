@@ -61,6 +61,7 @@ def test_asymmetric_segment_budgets_end_to_end(backend: Any, max_rows: int) -> N
     assert result.row_comparison == ("complete" if max_rows == 10 else "partial")
 
 
+@pytest.mark.postgres
 def test_exact_key_names_end_to_end(postgres: Any) -> None:
     ddl = '("Id" integer, id integer, payload text)'
     source = make_table(postgres, [(1, 2, "x")], ddl)

@@ -4,12 +4,14 @@ import datetime as dt
 import random
 from decimal import Decimal
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from backends import unique_name
 from helpers import DDL, INFINITE, INFINITE_DDL, Row, make_table, random_rows
 from whydiff import NormalizationRules, Status, diff_tables, render_text
+from whydiff.connectors.base import Connector
 
 
 def test_identical_tables(backend: Any) -> None:
@@ -67,6 +69,7 @@ def test_table_name_case_is_resolved(backend: Any) -> None:
     assert result.source.endswith(f":{mixed}")
 
 
+@pytest.mark.postgres
 def test_table_name_that_matches_several_tables(postgres: Any) -> None:
     name = unique_name("Twin")
     postgres.execute(f'create table "{name}" (id integer)')
@@ -252,3 +255,29 @@ def test_diagnosis_end_to_end(backend: Any) -> None:
     assert ("timezone", "created_at") in found
     assert ("range", "id") in found
     assert "time zone" in render_text(result)
+
+
+@pytest.mark.parametrize(
+    ("name", "minimum"),
+    [
+        ("bisection_factor", 2),
+        ("bucket_size", 1),
+        ("leaf_size", 1),
+        ("max_rows", 1),
+        ("max_bisection_levels", 0),
+        ("sample_limit", 0),
+    ],
+)
+def test_invalid_options_fail_before_queries(name: str, minimum: int) -> None:
+    conn: Any = Mock(spec=Connector)
+    options: dict[str, Any] = {name: minimum - 1}
+    with pytest.raises(ValueError, match=rf"^{name} must be at least {minimum}$"):
+        diff_tables(conn, "a", conn, "b", ["id"], **options)
+    assert not conn.mock_calls
+
+
+def test_empty_key_fails_before_queries() -> None:
+    conn: Any = Mock(spec=Connector)
+    with pytest.raises(ValueError, match="At least one key column is required"):
+        diff_tables(conn, "a", conn, "b", [])
+    assert not conn.mock_calls
