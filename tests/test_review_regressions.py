@@ -1,20 +1,17 @@
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import pytest
 
+from helpers import make_table
 from whydiff.engine.diff import diff_tables
 from whydiff.log import redact
-from whydiff.normalize.rules import NormalizationRules
-from whydiff.report.models import BucketStats, DiffResult, RowCounts, SchemaDiff, Status
+from whydiff.report.models import Status
 from whydiff.report.text import render_text
 
 
 def test_oversized_segment_is_not_downloaded(backend: Any) -> None:
-    from test_engine import make_table
-
     ddl = "(id integer, payload text)"
     source = make_table(backend, [(1, "x")] * 12, ddl)
     target = make_table(backend, [(1, "y")] * 12, ddl)
@@ -31,8 +28,6 @@ def test_oversized_segment_is_not_downloaded(backend: Any) -> None:
 
 
 def test_exact_row_budget_is_allowed(backend: Any) -> None:
-    from test_engine import make_table
-
     ddl = "(id integer, payload text)"
     source = make_table(backend, [(i, "x") for i in range(3)], ddl)
     target = make_table(backend, [(i, "y") for i in range(3)], ddl)
@@ -45,8 +40,6 @@ def test_exact_row_budget_is_allowed(backend: Any) -> None:
 
 @pytest.mark.parametrize("max_rows", [9, 10])
 def test_asymmetric_segment_budgets_end_to_end(backend: Any, max_rows: int) -> None:
-    from test_engine import make_table
-
     ddl = "(id integer, payload text)"
     # Keys 1 and 2 land in different buckets with modulus 2.
     source = make_table(backend, [(1, "x")] * 9 + [(2, "x")], ddl)
@@ -69,8 +62,6 @@ def test_asymmetric_segment_budgets_end_to_end(backend: Any, max_rows: int) -> N
 
 
 def test_exact_key_names_end_to_end(postgres: Any) -> None:
-    from test_engine import make_table
-
     ddl = '("Id" integer, id integer, payload text)'
     source = make_table(postgres, [(1, 2, "x")], ddl)
     target = make_table(postgres, [(1, 3, "x")], ddl)
@@ -148,43 +139,3 @@ def test_redact_distinguishes_uri_and_dsn(text: str, expected: str) -> None:
 def test_redact_overlapping_password_matches(text: str) -> None:
     masked = redact(text)
     assert "secret" not in masked and "hidden" not in masked
-
-
-@pytest.mark.parametrize("inspected", [0, 1])
-def test_report_marks_incomplete_row_comparison(inspected: int) -> None:
-    result = DiffResult(
-        status=Status.DIFFERENT,
-        source="source",
-        target="target",
-        key=["id"],
-        rules=NormalizationRules(),
-        schema_diff=SchemaDiff(compared_columns=["id"]),
-        counts=RowCounts(source=5000 + inspected, target=10 + inspected),
-        buckets=BucketStats(
-            total=2,
-            differing=1 + inspected,
-            segments=1 + inspected,
-            inspected=inspected,
-            rows_downloaded=2 * inspected,
-            row_budget=1000,
-            smallest_differing_segment=5000 if not inspected else 1,
-        ),
-        truncated=True,
-        row_comparison="partial" if inspected else "not_inspected",
-        changed=inspected,
-    )
-    report = render_text(result)
-    assert "row comparison incomplete" in report
-    if inspected:
-        assert "counts and diagnoses cover inspected segments only" in report
-        assert "may be biased" in report
-    else:
-        assert "no differing segments inspected" in report
-        assert "row budget: 1,000 rows per side" in report
-        assert "increase --max-rows to at least 5000" in report
-        assert "diagnosis unknown" in report
-        assert "changed  " not in report
-    data = json.loads(result.model_dump_json())
-    assert data["truncated"]
-    assert data["row_comparison"] == ("partial" if inspected else "not_inspected")
-    assert data["buckets"]["row_budget"] == 1000

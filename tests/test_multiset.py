@@ -6,10 +6,10 @@ from typing import Any
 
 import pytest
 
-from test_engine import make_table
+from helpers import make_table
 from whydiff import diff_tables, render_text
-from whydiff.engine.diff import Row, _compare_rows
-from whydiff.model import TypeFamily
+from whydiff.engine.rows import _compare_rows
+from whydiff.model import Row, TypeFamily
 from whydiff.normalize.rules import NormalizationRules
 from whydiff.report.models import BucketStats, DiffResult, RowCounts, SchemaDiff, Status
 

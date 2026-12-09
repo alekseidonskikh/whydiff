@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from test_engine import make_table, random_rows
+from helpers import make_table, random_rows
 from whydiff import diff_tables
 from whydiff.cli import main
 from whydiff.log import configure_logging, get_logger, printable, redact, shorten_sql
