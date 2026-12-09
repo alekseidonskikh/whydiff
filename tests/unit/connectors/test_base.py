@@ -14,9 +14,8 @@ def test_query_failure_is_logged_and_reraised(caplog: pytest.LogCaptureFixture) 
     error = RuntimeError("query failed")
     conn = Mock()
     conn.execute.side_effect = error
-    with caplog.at_level(logging.DEBUG, logger="whydiff.sql"):
-        with pytest.raises(RuntimeError) as exc:
-            run_query(conn, "select 1", "source count")
+    with caplog.at_level(logging.DEBUG, logger="whydiff.sql"), pytest.raises(RuntimeError) as exc:
+        run_query(conn, "select 1", "source count")
     assert exc.value is error
     conn.execute.assert_called_once_with("select 1")
     assert "source count failed after" in caplog.text
