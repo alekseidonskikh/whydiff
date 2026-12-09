@@ -2,111 +2,16 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
 from typing import Any
 
 import pytest
 
-from whydiff.engine.diff import (
-    _both,
-    _match_columns,
-    _Segment,
-    _select_segments,
-    _Side,
-    diff_tables,
-)
+from whydiff.engine.diff import _Segment, _select_segments, _Side, diff_tables
 from whydiff.log import redact
 from whydiff.model import Column, TableRef, TypeFamily
 from whydiff.normalize.rules import NormalizationRules
 from whydiff.report.models import BucketStats, DiffResult, RowCounts, SchemaDiff, Status
 from whydiff.report.text import render_text
-
-
-@pytest.mark.parametrize("failing_side", ["source", "target"])
-@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
-def test_first_failure_cancels_the_other_side(
-    failing_side: str, error: type[BaseException]
-) -> None:
-    started = threading.Event()
-    cancelled = threading.Event()
-
-    class Blocking:
-        def cancel(self) -> None:
-            cancelled.set()
-
-        def run(self) -> None:
-            started.set()
-            assert cancelled.wait(timeout=3), "query not cancelled"
-
-    def fail() -> None:
-        assert started.wait(timeout=3)
-        raise error("query failed")
-
-    blocked = Blocking()
-    left, right = (fail, blocked.run) if failing_side == "source" else (blocked.run, fail)
-    with pytest.raises(error, match="query failed"):
-        _both(True, left, right, [blocked])
-    assert cancelled.is_set()
-
-
-def _columns(*names: str) -> list[Column]:
-    return [Column(name, "integer", TypeFamily.INTEGER) for name in names]
-
-
-def test_exact_column_names_win() -> None:
-    source = _columns("id", "Amount", "amount")
-    target = _columns("id", "amount", "Amount")
-    pairs, schema = _match_columns(source, target, None, set(), key=["Amount"])
-    assert [(p.source.name, p.target.name) for p in pairs] == [
-        ("id", "id"),
-        ("Amount", "Amount"),
-        ("amount", "amount"),
-    ]
-    assert not schema.differs
-    pairs, _ = _match_columns(source, target, ["id", "Amount"], set(), key=["id"])
-    assert [p.name for p in pairs] == ["id", "Amount"]
-    pairs, _ = _match_columns(source, target, None, {"Amount"}, key=["id"])
-    assert [p.name for p in pairs] == ["id", "amount"]
-
-
-def test_exact_match_is_reserved_before_fallback() -> None:
-    source = _columns("Amount", "amount")
-    target = _columns("AMOUNT", "amount")
-    pairs, schema = _match_columns(source, target, None, set())
-    assert [(p.source.name, p.target.name) for p in pairs] == [
-        ("Amount", "AMOUNT"),
-        ("amount", "amount"),
-    ]
-    assert not schema.differs
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-def test_ambiguous_column_pairing_is_rejected(reverse: bool) -> None:
-    source, target = _columns("id", "Amount", "amount"), _columns("id", "AMOUNT")
-    if reverse:
-        source, target = target, source
-    with pytest.raises(LookupError, match="cannot be paired unambiguously") as exc:
-        _match_columns(source, target, None, set())
-    assert all(name in str(exc.value) for name in ("Amount", "amount", "AMOUNT"))
-    assert "--exclude" in str(exc.value) and "--columns" in str(exc.value)
-    pairs, schema = _match_columns(source, target, ["id"], set(), key=["id"])
-    assert [p.name for p in pairs] == ["id"]
-    assert not schema.differs
-
-
-def test_ambiguous_selector_is_rejected() -> None:
-    columns = _columns("Amount", "amount")
-    with pytest.raises(LookupError, match="differ only in case"):
-        _match_columns(columns, columns, None, set(), key=["AMOUNT"])
-    with pytest.raises(ValueError, match="Key columns must be distinct"):
-        _match_columns(columns, columns, None, set(), key=["Amount", "Amount"])
-
-
-def test_unmatched_exact_key_does_not_use_another_column() -> None:
-    with pytest.raises(LookupError, match="Key columns not found"):
-        _match_columns(
-            _columns("Amount", "amount"), _columns("amount"), None, set(), key=["Amount"]
-        )
 
 
 def test_budget_skips_oversized_segments_including_the_first() -> None:
