@@ -11,11 +11,20 @@ from typing import Any
 
 import pytest
 
-from test_engine import DDL, INFINITE, INFINITE_DDL, Row, make_table, random_rows
-from test_sql_parity import create_typed_table
+from tests.helpers import (
+    DDL,
+    INFINITE,
+    INFINITE_DDL,
+    Row,
+    create_typed_table,
+    make_table,
+    random_rows,
+)
 from whydiff import NormalizationRules, Status, diff_tables
 from whydiff.connectors import get_columns
 from whydiff.model import TableRef
+
+pytestmark = [pytest.mark.postgres, pytest.mark.duckdb]
 
 RULE_SETS = [
     NormalizationRules(),

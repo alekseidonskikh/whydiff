@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import random
 from collections.abc import Sequence
-from typing import Any
 
 import pytest
 
-from test_engine import make_table
-from whydiff import diff_tables, render_text
-from whydiff.engine.diff import Row, _compare_rows
-from whydiff.model import TypeFamily
+from tests.helpers import _totals
+from whydiff import render_text
+from whydiff.engine.rows import _compare_rows
+from whydiff.model import Row, TypeFamily
 from whydiff.normalize.rules import NormalizationRules
 from whydiff.report.models import BucketStats, DiffResult, RowCounts, SchemaDiff, Status
 
@@ -39,16 +38,6 @@ def _compare(
     )
     _compare_rows(result, source, target, n_keys, names, sample_limit, families)
     return result
-
-
-def _totals(result: DiffResult) -> tuple[int, int, int, int, int]:
-    return (
-        result.removed,
-        result.added,
-        result.changed,
-        result.duplicated_source,
-        result.duplicated_target,
-    )
 
 
 def _oracle(source: list[Row], target: list[Row], n_keys: int) -> tuple[int, int, int, int, int]:
@@ -281,77 +270,53 @@ def test_sample_budget_does_not_change_counts() -> None:
     assert result.duplicated == 99 and result.samples == []
 
 
-def test_duplicate_keys_with_nulls_in_database(backend: Any) -> None:
-    ddl = "(id integer, region text, value text)"
-    source = [(None, "x", "a"), (None, "x", "a"), (1, None, "b"), (1, None, "c")]
-    target = [(None, "x", "a"), (1, None, "b"), (1, None, "d"), (1, None, "d")]
-    a, b = make_table(backend, source, ddl), make_table(backend, target, ddl)
-    result = diff_tables(backend, a, backend, b, ["id", "region"], count_duplicate_keys=True)
-    assert result.status is Status.DIFFERENT
-    assert _totals(result) == (0, 0, 1, 1, 1)
-    assert result.duplicate_keys_source == 2
-    assert result.duplicate_keys_target == 1
-    assert result.duplicate_key_rows_source_total == result.duplicate_key_rows_target_total == 2
+@pytest.mark.parametrize(
+    ("source", "target", "expected"),
+    [
+        (["a", "a"], ["b"], (0, 0, 1, 1, 0)),
+        (["a"], ["b", "b"], (0, 0, 1, 0, 1)),
+        (["a", "a"], ["b", "b", "b"], (0, 0, 2, 0, 1)),
+        (["a", "a", "b"], ["a", "b", "b", "b"], (0, 0, 0, 1, 2)),
+        (["a", "a"], [], (2, 0, 0, 0, 0)),
+        ([], ["a", "a"], (0, 2, 0, 0, 0)),
+        (["common", "y"], ["common", "Y"], (0, 0, 1, 0, 0)),
+    ],
+    ids=[
+        "source-extra-after-change",
+        "target-extra-after-change",
+        "multiple-pairs",
+        "shared-rows",
+        "missing-target-key",
+        "missing-source-key",
+        "shared-version",
+    ],
+)
+def test_multiset_contract_examples(
+    source: list[str], target: list[str], expected: tuple[int, int, int, int, int]
+) -> None:
+    result = _compare([("1", v) for v in source], [("1", v) for v in target])
+    assert _totals(result) == expected
 
 
-def test_case_diagnosis_after_matching_shared_version(backend: Any) -> None:
-    ddl = "(id integer, value text)"
-    source = [(i, value) for i in range(50) for value in ("common", "y")]
-    target = [(i, value) for i in range(50) for value in ("common", "Y")]
-    a, b = make_table(backend, source, ddl), make_table(backend, target, ddl)
-    result = diff_tables(backend, a, backend, b, ["id"])
-    assert _totals(result) == (0, 0, 50, 0, 0)
-    assert result.paired_duplicate_rows == 0
-    finding = next(d for d in result.diagnoses if d.kind == "case")
-    assert finding.rows == finding.of_rows == 50
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ambiguity_on_either_side(reverse: bool) -> None:
+    source: list[Row] = [("1", "a")]
+    target: list[Row] = [("1", "b"), ("1", "c")]
+    if reverse:
+        source, target = target, source
+    result = _compare([], [])
+    affected = _compare_rows(result, source, target, 1, _NAMES, 10, _FAMILIES)
+    assert _totals(result) == ((1, 0, 1, 0, 0) if reverse else (0, 1, 1, 0, 0))
+    assert result.paired_duplicate_rows == 1
+    assert not affected.changed and not affected.added and not affected.removed
+    assert "not update history" in render_text(result)
 
 
-def test_full_duplicate_count_in_equal_tables(backend: Any) -> None:
-    ddl = "(id integer, region text, value text)"
-    rows = [(None, None, "a"), (None, None, "b"), (1, "x", "a"), (1, "x", "a")]
-    a, b = make_table(backend, rows, ddl), make_table(backend, rows[::-1], ddl)
-    plain = diff_tables(backend, a, backend, b, ["id", "region"])
-    assert plain.duplicate_key_rows_source_total is None
-    result = diff_tables(
-        backend, a, backend, b, ["id", "region"], count_duplicate_keys=True, where="id is null"
-    )
-    assert result.status is Status.IDENTICAL
-    assert result.buckets.rows_downloaded == 0
-    assert result.duplicate_keys_source == result.duplicate_keys_target == 0
-    assert result.duplicate_key_rows_source_total == result.duplicate_key_rows_target_total == 1
-
-
-def test_duplicate_count_does_not_override_row_budget(backend: Any) -> None:
-    ddl = "(id integer, value text)"
-    a = make_table(backend, [(0, "x")] * 100, ddl)
-    b = make_table(backend, [(0, "x")], ddl)
-    result = diff_tables(backend, a, backend, b, ["id"], max_rows=10, count_duplicate_keys=True)
-    assert result.status is Status.DIFFERENT and result.truncated
-    assert result.row_comparison == "not_inspected" and result.buckets.rows_downloaded == 0
-    assert result.duplicated == 0
-    assert result.duplicate_key_rows_source_total == 99
-    assert result.duplicate_key_rows_target_total == 0
-
-
-def test_multiset_across_databases(postgres: Any, duckdb_backend: Any) -> None:
-    ddl = "(id integer, region text, value text)"
-    source = [(None, "x", "Ж"), (None, "x", "Ж"), (1, None, "a"), (1, None, "b")]
-    target = [(1, None, "c"), (None, "x", "Ж"), (1, None, "a"), (1, None, "c")]
-    a = make_table(postgres, source, ddl)
-    b = make_table(duckdb_backend, target, ddl)
-    for left, s, right, t, expected in (
-        (postgres, a, duckdb_backend, b, (0, 0, 1, 1, 1)),
-        (duckdb_backend, b, postgres, a, (0, 0, 1, 1, 1)),
-    ):
-        result = diff_tables(
-            left,
-            s,
-            right,
-            t,
-            ["id", "region"],
-            bucket_size=1,
-            count_duplicate_keys=True,
-        )
-        assert result.status is Status.DIFFERENT
-        assert _totals(result) == expected
-        assert result.duplicate_key_rows_source_total == result.duplicate_key_rows_target_total == 2
+def test_mixed_naive_and_aware_intervals_do_not_suggest_scd2() -> None:
+    names = ["id", "valid_from", "valid_to"]
+    families = [TypeFamily.INTEGER, TypeFamily.TIMESTAMP, TypeFamily.TIMESTAMP]
+    a = ("1", "2026-01-01T00:00:00", "2026-02-01T00:00:00")
+    b = ("1", "2026-02-01T00:00:00+00:00", "2026-03-01T00:00:00+00:00")
+    result = _compare([a, b], [a], names=names, families=families)
+    finding = next(d for d in result.diagnoses if d.kind == "duplicate_keys")
+    assert "--scd2" not in finding.message

@@ -2,53 +2,14 @@ from __future__ import annotations
 
 import datetime as dt
 import random
-from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
 
 import pytest
 
-from backends import unique_name
+from tests.backends import unique_name
+from tests.helpers import DDL, INFINITE, INFINITE_DDL, Row, make_table, random_rows
 from whydiff import NormalizationRules, Status, diff_tables, render_text
-
-Row = tuple[int, str | None, Decimal | None, dt.datetime | None, bool | None]
-DDL = "(id integer, name text, amount numeric(12,2), created_at timestamp, active boolean)"
-
-
-def literal(value: Any) -> str:
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, Decimal)):
-        return str(value)
-    if isinstance(value, dt.datetime):
-        return f"'{value.isoformat()}'"
-    return "'" + str(value).replace("'", "''") + "'"
-
-
-def make_table(conn: Any, rows: Sequence[tuple[Any, ...]], ddl: str = DDL) -> str:
-    name = unique_name("t")
-    conn.execute(f"create table {name} {ddl}")
-    for i in range(0, len(rows), 1000):
-        chunk = rows[i : i + 1000]
-        values = ", ".join("(" + ", ".join(literal(v) for v in r) + ")" for r in chunk)
-        conn.execute(f"insert into {name} values {values}")
-    return name
-
-
-def random_rows(rng: random.Random, n: int) -> list[Row]:
-    base = dt.datetime(2026, 1, 1)
-    return [
-        (
-            i,
-            rng.choice([None, "", f"name {i}", "Ж" * rng.randint(1, 3)]),
-            None if rng.random() < 0.1 else Decimal(rng.randint(-(10**6), 10**6)) / 100,
-            base + dt.timedelta(seconds=rng.randint(0, 10**7), microseconds=rng.randint(0, 999999)),
-            rng.choice([True, False, None]),
-        )
-        for i in range(n)
-    ]
 
 
 def test_identical_tables(backend: Any) -> None:
@@ -106,6 +67,7 @@ def test_table_name_case_is_resolved(backend: Any) -> None:
     assert result.source.endswith(f":{mixed}")
 
 
+@pytest.mark.postgres
 def test_table_name_that_matches_several_tables(postgres: Any) -> None:
     name = unique_name("Twin")
     postgres.execute(f'create table "{name}" (id integer)')
@@ -114,10 +76,6 @@ def test_table_name_that_matches_several_tables(postgres: Any) -> None:
         diff_tables(postgres, name.lower(), postgres, name.lower(), ["id"])
     exact = diff_tables(postgres, name, postgres, name.upper(), ["id"])
     assert exact.status is Status.IDENTICAL
-
-
-INFINITE_DDL = "(id integer, d date, ts timestamp, tz timestamptz)"
-INFINITE = "(1, 'infinity', '-infinity', 'infinity'), (2, '2026-01-01', '2026-01-01 10:00', null)"
 
 
 def test_infinite_dates_are_not_null(backend: Any) -> None:
@@ -295,3 +253,16 @@ def test_diagnosis_end_to_end(backend: Any) -> None:
     assert ("timezone", "created_at") in found
     assert ("range", "id") in found
     assert "time zone" in render_text(result)
+
+
+@pytest.mark.postgres
+def test_exact_key_names_end_to_end(postgres: Any) -> None:
+    ddl = '("Id" integer, id integer, payload text)'
+    source = make_table(postgres, [(1, 2, "x")], ddl)
+    target = make_table(postgres, [(1, 3, "x")], ddl)
+    result = diff_tables(postgres, source, postgres, target, ["Id"])
+    assert result.key == ["Id"]
+    assert result.changed == 1
+    assert result.samples[0].changed_columns == ["id"]
+    with pytest.raises(LookupError, match="differ only in case"):
+        diff_tables(postgres, source, postgres, target, ["ID"])

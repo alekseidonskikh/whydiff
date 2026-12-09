@@ -4,7 +4,7 @@ from decimal import Decimal
 import pytest
 
 from whydiff.constants import NULL_TOKEN
-from whydiff.model import Column, TableRef, TypeFamily
+from whydiff.model import Column, TypeFamily
 from whydiff.normalize import NormalizationRules, encode_token, hash_normalized, normalize_value
 
 RULES = NormalizationRules()
@@ -145,12 +145,3 @@ def test_text_options() -> None:
 def test_boolean() -> None:
     assert normalize_value(True, col(TypeFamily.BOOLEAN), RULES) == "1"
     assert normalize_value(False, col(TypeFamily.BOOLEAN), RULES) == "0"
-
-
-def test_table_ref() -> None:
-    assert TableRef.parse("s.t") == TableRef("s", "t")
-    assert TableRef.parse("t") == TableRef(None, "t")
-    assert TableRef.parse(" s . t ") == TableRef("s", "t")
-    for bad in ("a.b.c", "", "s.", ".t", " . "):
-        with pytest.raises(ValueError):
-            TableRef.parse(bad)

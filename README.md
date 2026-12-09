@@ -3,17 +3,23 @@
 Diff two tables, even in different databases, and get a guess at why they differ.
 
 > [!WARNING]
-> Work in progress, not usable yet. The diff itself works on Postgres/Greenplum
-> and DuckDB, but nothing is released: the package on PyPI only holds the name,
-> and the CLI, the API and the output will change. Please don't use it in
-> production. Issues and ideas are welcome.
+> Pre-alpha (0.1.0.dev0). The engine works on PostgreSQL and DuckDB, with a
+> PostgreSQL-based Greenplum connector. Greenplum is not covered by the current
+> CI matrix. The package on PyPI only holds the name; install from git to try
+> the code. The API and report format are not stable. Do not rely on this
+> version for production checks.
 
-Most diff tools stop at "these tables don't match". whydiff also shows which
-rows and columns changed and tries to explain the change. Here it compares an
-orders table with a copy that went through a buggy pipeline:
+whydiff compares schemas and data, including repeated keys, and tries to explain
+why the results differ. It runs checksums in each database and downloads rows
+from differing segments. Here is an illustrative excerpt of an orders diff
+(not a benchmark):
 
 ```
 $ whydiff diff postgresql://localhost/shop orders postgresql://localhost/shop orders_v2 --key id
+
+source   postgres:orders
+target   postgres:orders_v2
+key      id
 
 rows     200,000 vs 199,999  (-1)
 buckets  63 of 100 differ
@@ -41,55 +47,120 @@ DIFFERENT in 3.40s
 
 The diagnosis is the main point of the project. For each changed column
 whydiff looks at the pairs of old and new values and checks for common causes:
-a constant time shift (a time zone if it is a whole number of hours), lost
-timestamp precision, rounding, a unit change like x100, a constant offset,
-float noise, trimmed, case-changed or truncated text, `''` vs `NULL`, values
+a constant time shift (a possible time zone mismatch), lost timestamp
+precision, rounding, a unit change like x100, a constant offset, float noise,
+trimmed, case-changed or truncated text, `''` vs `NULL`, values
 set to `NULL` or filled in, flipped booleans, swapped columns. It also checks
 whether the affected rows sit in one key range or time window, or share one
 value of some column. Value patterns must cover at least 95% of the affected
-rows and are not inferred from a single row. A single observed extra copy is
-reported as a fact, not as evidence of a repeated load.
+rows and are not inferred from a single row. Concentration checks use their own
+thresholds. A single observed extra copy is reported as a fact, not as evidence
+of a repeated load. These findings are hypotheses, not proof of the cause.
 
 ## Try it
 
-There is no release yet, so install from git:
+Requires Python 3.11 or newer. There is no release yet, so install from git:
 
 ```bash
 pip install "whydiff[postgres,duckdb] @ git+https://github.com/alekseidonskikh/whydiff"
 
-whydiff diff postgresql://user@prod/db public.orders duckdb:///dev.duckdb main.orders --key id
+whydiff diff postgresql://user@prod/db public.orders duckdb:///absolute/path/dev.duckdb main.orders --key id
 whydiff diff SRC TABLE TGT TABLE -k id --exclude updated_at --where "created_at >= '2026-01-01'"
 whydiff diff SRC TABLE TGT TABLE -k id --timestamp-precision 3 --trim --json
-whydiff diff SRC TABLE TGT TABLE -k id -v     # progress on stderr; -vv also logs every SQL query
+whydiff diff SRC TABLE TGT TABLE -k id -v     # progress on stderr
+whydiff diff --help
 ```
 
-The exit code is 0 if the tables are identical, 1 if they differ and 2 on an
-error, so it works as a CI check. The report goes to stdout, logs and errors to
-stderr. Passwords in connection strings are masked in both.
+`SRC` and `TGT` stand for connection URIs. Table names can be qualified with a
+schema. Use `--key id,region` for a composite key; a key need not be unique.
+`--columns` selects columns, `--exclude` skips them, and key columns are always
+compared. `--where` applies to both sides unless `--target-where` is set.
+Names are resolved exactly first, then by unambiguous case-insensitive match.
 
-Some things to keep in mind on a production database:
+| Exit code | Meaning |
+|-----------|---------|
+| 0 | IDENTICAL under the current hash and normalization rules |
+| 1 | DIFFERENT, even if the row comparison is incomplete |
+| 2 | Error |
+| 130 | Interrupted with Ctrl+C |
 
-- The report shows example rows with their values, and a diagnosis can quote a
-  value. `--samples 0` drops the examples, for instance in CI logs that other
-  people can read.
-- Connections are read-only, but `--where` goes into the queries as SQL and
-  can read other tables. Pass only filters you trust, or connect with a role
-  that can read just the tables being compared.
-- Over a network, add `sslmode=require` to a Postgres URI. whydiff warns when
-  a connection to another host is not encrypted.
-- On Postgres all queries of one diff run in one read-only snapshot, so the
-  numbers agree with each other. The transaction stays open until the diff
-  ends and holds back vacuum meanwhile. On a busy primary use `--no-snapshot`
-  or `--statement-timeout`, or diff a replica.
+The report goes to stdout, logs and errors to stderr. `--json` writes a
+`DiffResult` as JSON. Use `-v` for progress, `-vv` for SQL and query timings,
+`-q` for errors only, or set `WHYDIFF_VERBOSITY` (-1, 0, 1 or 2).
 
 From Python:
 
 ```python
+from contextlib import closing
+
 from whydiff import connect, diff_tables, render_text
 
-result = diff_tables(connect("postgresql://..."), "orders", connect("duckdb:///dev.duckdb"), "orders", ["id"])
+with closing(connect("postgresql://user@prod/db")) as source:
+    with closing(connect("duckdb:///absolute/path/dev.duckdb")) as target:
+        result = diff_tables(source, "public.orders", target, "main.orders", ["id"])
+
 print(render_text(result))
+print(result.model_dump_json(indent=2))
 ```
+
+Connections passed to `diff_tables()` remain the caller's responsibility.
+The CLI reuses one connection when the two URIs are identical; separate
+connections can execute queries in parallel. To read a JSON result in Python,
+use `DiffResult.model_validate_json(text)` (import `DiffResult` from `whydiff`).
+
+## Row budget and result coverage
+
+`--max-rows` (default 1,000,000) limits downloaded rows **per side**, not bytes
+or database scans. Only complete differing segments that fit both budgets are
+inspected. Large segments can be skipped, even if they are the first segment.
+`--no-bisect` disables splitting; `--bucket-size`, `--leaf-size` and
+`--bisection-threshold` control segmentation.
+
+The JSON field `row_comparison` describes coverage of differing segments:
+
+| Value | Meaning |
+|-------|---------|
+| `complete` | All differing segments were inspected, or none differed |
+| `partial` | Some differing segments were skipped |
+| `not_inspected` | Differing segments exist but none fit the budget |
+
+`truncated` is true in the last two cases. Row difference counters describe
+only the inspected segments and can be zero even when a difference is known.
+Diagnoses may be biased by the selected segments. Check coverage before using
+row counts in a CI policy. `buckets` includes the budget, inspected segment
+count, downloaded rows and smallest differing segment. The text report marks
+an incomplete comparison and suggests a larger budget when nothing fits.
+
+## Connections and sensitive data
+
+- PostgreSQL connections and DuckDB database files opened by whydiff are
+  read-only. DuckDB's in-memory mode is not read-only, and a caller-supplied
+  DuckDB connection bypasses the connector's setup; treat it as trusted.
+- `--where` and `--target-where` are trusted SQL expressions, not a sandbox.
+  The filter check prevents several forms of statement escape but cannot stop
+  a subquery from reading other tables. Use least-privilege database roles.
+- Avoid passwords in command arguments or URIs. For PostgreSQL use a libpq
+  password file (`.pgpass` or `PGPASSFILE`) or a service configuration.
+  Recognized password patterns are masked in CLI logs and errors, but this
+  is not general secret or data redaction.
+- For remote PostgreSQL use `sslmode=verify-full` with a trusted CA and a
+  matching hostname. `sslmode=require` requires encryption but does not
+  reliably verify server identity. Unencrypted remote connections currently
+  trigger a warning, not a refusal.
+- By default each PostgreSQL connection uses a read-only REPEATABLE READ
+  transaction until it is closed. Separate connections do not share one
+  snapshot. Long transactions can hold back vacuum; prefer a replica or use
+  `--statement-timeout` to limit individual queries. `--no-snapshot` allows
+  the data seen by later queries to change. DuckDB does not currently hold
+  one explicit transaction over the entire diff.
+- DuckDB setup installs and loads ICU before disabling external access and
+  locking configuration. The first use may need network access. If ICU
+  cannot load, time-zone-aware timestamps cannot be compared.
+- Reports contain normalized row values, table names and filters. Diagnoses
+  can quote values, including at INFO log level, and DEBUG can show SQL.
+  `--samples 0` removes examples only; it is not a redaction mode. Keep reports
+  and logs private when comparing sensitive data. Python applications configure
+  their own logging and do not automatically get the CLI's safe formatter.
 
 ## Repeated keys
 
@@ -106,77 +177,130 @@ values for a key, value-pattern diagnoses omit ambiguous pairs and their
 unpaired rows. Duplicate samples show the original multiplicities and the
 number of extra copies separately.
 
+For one key, with A and B denoting distinct normalized rows:
+
+| Source | Target | Result |
+|--------|--------|--------|
+| A, A | A | 1 extra source copy |
+| A, A | B | 1 changed, 1 extra source copy |
+| A, A | B, B, B | 2 changed, 1 extra target copy |
+| A, A | no rows | 2 removed |
+| Common, A | Common, B | 1 changed |
+
+Duplicate-key diagnoses can suggest SCD2 history when rows resemble disjoint
+validity intervals. There is no dedicated SCD2 comparison mode yet.
+
 The `duplicate_keys_source` and `duplicate_keys_target` JSON fields count
 keys that repeat in the inspected segments, not the whole table. To check for
 extra rows per key across both filtered tables, including equal segments, use
 `--count-duplicate-keys` (Python: `count_duplicate_keys=True`). This adds one
 aggregate query per side and uses the database's native key grouping, including
-NULL keys. The totals may differ from duplicate counts after normalization.
+NULL keys. The totals (`duplicate_key_rows_source_total` and
+`duplicate_key_rows_target_total`) may differ from duplicate counts after
+normalization. They are null in JSON unless requested.
 Equal tables can have duplicates; the extra scan does not change the verdict.
 If the download budget prevents inspection, row counts and diagnoses remain
 incomplete even with this flag.
 
 ## How it works
 
-1. Columns are matched by exact name first, then by unambiguous
-   case-insensitive name. Types are harmonized across databases, so an
-   `integer` on one side and a `numeric(12,2)` on the other are both
-   compared as decimals.
-2. Every value is turned into a canonical string. Numbers are compared
-   exactly by default: `1.50` equals `1.5`, but `1.2e-7` does not equal
-   `3.4e-7`. Rounding (`--decimal-scale`, `--float-digits`), timestamp
-   precision, trimming and case are options. Text is hashed as UTF-8 whatever
-   the database encoding is. Each row is hashed into a 60-bit integer, and rows
-   go into buckets by the hash of their key.
-3. Each database returns only `count(*)` and `sum(row_hash)` per bucket. A sum
-   doesn't depend on row order, so nothing has to be sorted.
-4. A differing bucket that is still large is split into 32 parts and compared
-   again, until segments are down to about 64 rows. Every level is one more
-   scan of the table, so it only runs when it saves downloading more than
-   10,000 rows. On the demo above this brings the download from 252,547 rows
-   to 12,913.
-5. Rows are downloaded only from complete differing segments within the row
-   budget and compared by key as multisets.
-6. The diagnosis runs on those rows. Unchanged rows from the same segments
-   serve as the baseline, which may not represent the whole table.
+1. Match columns and harmonize their type families. Unmatched selected columns
+   affect the verdict; type mismatches are reported separately and do not
+   by themselves make the result DIFFERENT.
+2. Normalize values to canonical strings. For example, `1.50` equals `1.5`
+   but `1.2e-7` does not normally equal `3.4e-7`. Encode NULL separately from
+   text, and prefix non-NULL values with their byte lengths. Use the first
+   60 bits of MD5 as the row hash, and bucket rows by their key hash.
+3. Each database returns row counts and sums of row hashes per bucket. Sums
+   are compared modulo 2^64 and do not depend on row order.
+4. Split large differing buckets into 32 children per level by default.
+   Stop when segments are small enough (64 rows), another scan would save
+   too little download (10,000 rows), the last split did not isolate the
+   differences, or the level limit (4) or hash space is reached.
+5. Download normalized rows from complete selected segments and compare
+   them by key as multisets. Check fetched row counts against the earlier
+   checksums; this can detect count changes, not all concurrent updates.
+6. Diagnose differences using those rows. Unchanged rows from the same
+   segments are the baseline, which may not represent the whole table.
 
-The SQL for each database is tested against a reference implementation in
-plain Python, so the same data gets the same hash everywhere.
+SQL normalization and hashing are tested against a Python reference. The
+current implementation is not an exact cross-database comparison:
+
+- Matching checksums are probabilistic, not proof of equality.
+- No rounding is requested by default, but type harmonization can lose
+  precision (for example, REAL vs DOUBLE compares at single precision).
+  Timestamp normalization currently keeps at most six fractional digits.
+  The current normalization can also lose the era of dates before the
+  common era and the sub-microsecond precision of nanosecond timestamps.
+- `--decimal-scale`, `--float-digits`, `--timestamp-precision`, `--trim` and
+  `--ignore-case` change the meaning of equality. Key values are normalized
+  too; there is not yet a separate strict key policy.
+- Unrecognized type families use database text representations. Their
+  semantic equivalence is not guaranteed. Older PostgreSQL-based servers
+  and SQL_ASCII databases also have documented normalization limitations.
 
 ## Plans
 
-- More sources: Parquet and CSV through DuckDB, then ClickHouse and Snowflake,
-  later MySQL, Oracle and MSSQL.
-- A same-database mode that runs a `FULL OUTER JOIN` in the database instead
-  of downloading rows.
-- Tolerances for floats and decimals.
-- Incremental windows, SCD2 tables, tables without a primary key, replication
-  and CDC checks.
-- More diagnoses, Markdown and HTML reports, a GitHub Action.
+The roadmap below is planned work, not a list of supported features or release
+commitments. The current priority is correctness and security of the existing
+engine before adding new strategies and sources.
 
 | Version | Focus |
 |---------|-------|
-| 0.1 | Core engine: Postgres/Greenplum, DuckDB, schema diff, row diff, CLI |
-| 0.2 | ClickHouse, Snowflake, SCD2, tolerances, HTML/Markdown reports |
-| 0.3 | More diagnoses, `watch` mode for CDC, tables without a key |
-| 1.0 | Stable Python API, docs site, connector plugins |
+| 0.1 | Harden PostgreSQL/Greenplum and DuckDB comparison: strict keys, type planning, hash guarantees, resource limits, connection/report security and release tests |
+| 0.2 | ClickHouse and Snowflake, SCD2 and incremental windows, tolerances, streaming/export, batch profiles and CI policies, dbt Core integration, run history and Prometheus/Grafana monitoring |
+| 0.3 | More types and diagnoses, keyless comparison, watch/CDC, dbt DAG diagnostics, OpenTelemetry, orchestration integrations and further databases |
+| 1.0 | Stable Python API and report contracts, documentation and connector plugins |
+
+A same-database join strategy and Parquet/CSV sources are candidates for 0.1
+or 0.2 depending on readiness. Future result materialization is opt-in and
+separate from read-only comparisons. User-operated monitoring is optional;
+product telemetry sent to the developer is not planned.
 
 ## Development
 
-Python runs on your machine through [uv](https://docs.astral.sh/uv/), the
-databases run in Docker.
+Python runs on your machine through [uv](https://docs.astral.sh/uv/).
+PostgreSQL runs in Docker; DuckDB runs in the Python process.
 
 ```bash
-make setup   # .venv with dev dependencies, .env from .env.example
-make up      # Postgres 16 on localhost:5433, with demo data
-make test    # all tests, including Postgres
-make demo    # diff the demo tables orders and orders_v2
-make lint    # ruff + mypy, as in CI
-make         # list all targets
+make setup      # .venv with dev dependencies, .env from .env.example
+make up         # Postgres 16 on localhost:5433, with demo data
+make test       # all tests, including Postgres
+make test-fast  # without the configured Postgres URI
+make demo       # diff the demo tables orders and orders_v2
+make demo-api   # same diff through the Python API
+make lint       # Ruff lint and format checks, mypy
+make            # list all targets
 ```
 
-Without make: `uv sync --group dev`, `docker compose up -d --wait`, then
-`uv run pytest` with `WHYDIFF_TEST_PG_URI` set as in `.env.example`.
+Tests are organized by responsibility:
+
+```text
+tests/
+  unit/          # components, reference normalization, diagnosis, CLI contract
+  integration/   # database connectors, engine, cross-database and SQL parity
+  helpers.py     # shared test data and table builders
+  backends.py    # writable test connectors
+  conftest.py    # fixtures and required backend checks
+```
+
+```bash
+uv run pytest tests/unit
+uv run pytest tests/integration
+uv run pytest tests/unit/engine
+uv run pytest -m "not postgres"
+```
+
+Unit tests include an independent multiset oracle, hand-written regression
+cases and Hypothesis-generated mutations. Integration tests use PostgreSQL
+and DuckDB. Cross-database cases carry both database markers.
+
+Without make: `uv sync --locked --group dev`, `docker compose up -d --wait`,
+then `uv run pytest` with `WHYDIFF_TEST_PG_URI` set as in `.env.example`.
+Missing database backends cause local integration tests to skip, with reasons
+shown. CI uses Python 3.11 and 3.14, PostgreSQL 16 and DuckDB, and sets
+`WHYDIFF_REQUIRE_BACKENDS=1` to fail when required drivers or the PostgreSQL
+URI are missing. Use the same setting for a full local acceptance run.
 `make reset` wipes the database volume and re-runs the init scripts.
 
 ## License
