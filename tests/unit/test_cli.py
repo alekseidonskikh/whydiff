@@ -149,6 +149,7 @@ def test_argparse_errors_hide_credentials(
     [
         ("postgresql://test:connection/secret@localhost/db", "***"),
         ("postgresql://localhost:5432/db@archive", "postgresql://localhost:5432/db@archive"),
+        ("postgresql://[::1]:5432/db@archive", "postgresql://[::1]:5432/db@archive"),
         (
             "postgresql://localhost:%35%34%33%32/db@archive",
             "postgresql://localhost:%35%34%33%32/db@archive",
