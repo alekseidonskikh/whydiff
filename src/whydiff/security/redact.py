@@ -3,21 +3,21 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import Context
 from typing import NamedTuple
 from urllib.parse import quote, unquote
 
-from whydiff.security._redact_config import (
-    _DSN_ESCAPE,
-    _DSN_FIELD,
-    _KNOWN,
-    _MASK,
-    _PASSWORD_KEYS,
-    _QUERY_FIELD,
-    _URI,
-    _USERINFO,
+from whydiff.security.redact_config import (
+    DSN_ESCAPE,
+    DSN_FIELD,
+    KNOWN,
+    MASK,
+    PASSWORD_KEYS,
+    QUERY_FIELD,
+    URI,
+    USERINFO,
 )
 
 
@@ -28,8 +28,8 @@ class _Credential(NamedTuple):
 
 
 def _query_fields(text: str, start: int, end: int) -> Iterator[tuple[int, _Credential]]:
-    for field in _QUERY_FIELD.finditer(text, start, end):
-        if unquote(field["key"]).lower() in _PASSWORD_KEYS:
+    for field in QUERY_FIELD.finditer(text, start, end):
+        if unquote(field["key"]).lower() in PASSWORD_KEYS:
             separator = text.find("&", field.end(), end)
             stop = end if separator < 0 else separator
             yield (
@@ -39,7 +39,7 @@ def _query_fields(text: str, start: int, end: int) -> Iterator[tuple[int, _Crede
 
 
 def _uri_password(text: str, start: int, end: int) -> _Credential | None:
-    userinfo = _USERINFO.match(text, start, end)
+    userinfo = USERINFO.match(text, start, end)
     if userinfo:
         # A malformed password with an unescaped @ must not be masked in pieces.
         stop = text.rfind("@", userinfo.end(), end)
@@ -75,12 +75,12 @@ def _dsn_value(text: str, start: int) -> _Credential:
             if stop_quote is None
             else text[start + 1 : stop_quote] + text[stop_quote + 1 : end]
         )
-    return _Credential(start, end, _DSN_ESCAPE.sub(r"\1", value))
+    return _Credential(start, end, DSN_ESCAPE.sub(r"\1", value))
 
 
 def _credentials(text: str) -> Iterator[_Credential]:
     query_ends: dict[int, int] = {}
-    for uri in _URI.finditer(text):
+    for uri in URI.finditer(text):
         password = _uri_password(text, uri.start(), uri.end())
         if password is not None:
             yield password
@@ -97,7 +97,7 @@ def _credentials(text: str) -> Iterator[_Credential]:
                 yield field
 
     scanned_until = 0
-    for assignment in _DSN_FIELD.finditer(text):
+    for assignment in DSN_FIELD.finditer(text):
         if assignment.start() >= scanned_until:
             field = _dsn_value(text, assignment.end())
             # Ampersands delimit URI options but can belong to a DSN value.
@@ -111,7 +111,7 @@ def _argument_secrets(argument: str) -> Iterator[str]:
         yield argument[field.start : field.end]
         yield field.value
     # An argv item has a known end even when an invalid URI contains spaces.
-    uri = _URI.search(argument)
+    uri = URI.search(argument)
     if uri and uri.end() != len(argument):
         password = _uri_password(argument, uri.start(), len(argument))
         if password is not None:
@@ -126,12 +126,12 @@ def _argument_secrets(argument: str) -> Iterator[str]:
 
 def remember_credentials(*values: str) -> None:
     """Include values in the active scope, including common echoed forms."""
-    known = _KNOWN.get()
+    known = KNOWN.get()
     if known is None:
         return
     variants = set(known)
     for value in values:
-        if value and value != _MASK:
+        if value and value != MASK:
             variants.update(
                 (
                     value,
@@ -141,37 +141,39 @@ def remember_credentials(*values: str) -> None:
                     value.replace("'", "''"),
                 )
             )
-    _KNOWN.set(frozenset(variants))
+    KNOWN.set(frozenset(variants))
 
 
 def redaction_active() -> bool:
-    return _KNOWN.get() is not None
+    return KNOWN.get() is not None
 
 
 def credential_context() -> Context:
     """Carry the invocation's credentials into one worker thread."""
     context = Context()
-    context.run(_KNOWN.set, _KNOWN.get())
+    context.run(KNOWN.set, KNOWN.get())
     return context
 
 
 @contextmanager
-def credential_scope(arguments: Sequence[str], *, password: str = "") -> Iterator[None]:
+def credential_scope(
+    arguments: Sequence[str], *, password: str = ""
+) -> Generator[None, None, None]:
     """Keep known credentials for one invocation and discard them on exit."""
-    token = _KNOWN.set(frozenset())
+    token = KNOWN.set(frozenset())
     try:
         remember_credentials(
             password, *(secret for arg in arguments for secret in _argument_secrets(arg))
         )
         yield
     finally:
-        _KNOWN.reset(token)
+        KNOWN.reset(token)
 
 
 def redact(text: str) -> str:
     """Mask URI and DSN passwords and any credentials known to this invocation."""
     spans = [(field.start, field.end) for field in _credentials(text)]
-    for value in _KNOWN.get() or ():
+    for value in KNOWN.get() or ():
         start = text.find(value)
         while start >= 0:
             spans.append((start, start + len(value)))
@@ -187,7 +189,7 @@ def redact(text: str) -> str:
     parts: list[str] = []
     offset = 0
     for start, end in merged:
-        parts.extend((text[offset:start], _MASK))
+        parts.extend((text[offset:start], MASK))
         offset = end
     parts.append(text[offset:])
     return "".join(parts)
