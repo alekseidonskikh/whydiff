@@ -154,7 +154,9 @@ an incomplete comparison and suggests a larger budget when nothing fits.
   quoted by diagnoses, it masks explicit URI and DSN passwords of any
   length. Plain credentials are masked at token boundaries if the password
   has at least eight characters before encoding. Short passwords can still
-  appear as ordinary data. Counts, names, filters and diagnostic statistics
+  appear as ordinary data. The CLI also masks known credentials at token
+  boundaries in string literals in displayed SQL filters and sends the
+  original filters to the database. Counts, names and diagnostic statistics
   keep their original values. Encode a slash in a URI password as `%2F`.
   Process arguments remain visible to the operating system.
 - For remote PostgreSQL use `sslmode=verify-full` with a trusted CA and a

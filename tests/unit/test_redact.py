@@ -95,6 +95,13 @@ def test_at_sign_in_uri_query_is_outside_userinfo(uri: str, expected: str) -> No
     assert redact(f"could not connect: {uri} failed") == f"could not connect: {expected} failed"
 
 
+@pytest.mark.parametrize("user", ["user?tag", "user name"])
+def test_redact_postgres_userinfo_with_question_mark_or_space(user: str) -> None:
+    assert redact(f"postgresql://{user}:synthetic-secret@localhost/db") == (
+        f"postgresql://{user}:***@localhost/db"
+    )
+
+
 @pytest.mark.parametrize(
     ("argument", "echoed"),
     [

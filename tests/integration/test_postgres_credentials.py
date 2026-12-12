@@ -24,7 +24,10 @@ def pg_login(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, str], str]:
     assert PG_URI
     with psycopg.connect(PG_URI) as conn:
         if not conn.pgconn.used_password:
-            pytest.skip("credential file tests need a password-authenticated PostgreSQL login")
+            reason = "credential file tests need a password-authenticated PostgreSQL login"
+            if os.environ.get("WHYDIFF_REQUIRE_BACKENDS") == "1":
+                pytest.fail(reason, pytrace=False)
+            pytest.skip(reason)
         # Use the same test account regardless of how libpq obtained its password.
         params = dict(conn.info.get_parameters())
         params.update(host=conn.info.host, port=str(conn.info.port), dbname=conn.info.dbname)

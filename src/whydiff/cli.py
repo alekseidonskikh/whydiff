@@ -20,7 +20,12 @@ from whydiff.engine import diff_tables
 from whydiff.log import configure_logging, get_logger, printable
 from whydiff.normalize import NormalizationRules
 from whydiff.report import DiffResult, Status, render_text
-from whydiff.security.redact import credential_scope, redact, redact_report_value
+from whydiff.security.redact import (
+    credential_scope,
+    redact,
+    redact_report_filter,
+    redact_report_value,
+)
 from whydiff.security.redact_config import URI
 
 
@@ -167,7 +172,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run(args)
 
 
-def _mask_sample_values(result: DiffResult) -> DiffResult:
+def _mask_report(result: DiffResult) -> DiffResult:
     samples = []
     for sample in result.samples:
         # Mask values before rendering so column names and counts stay usable.
@@ -181,7 +186,13 @@ def _mask_sample_values(result: DiffResult) -> DiffResult:
             if values is not None
         }
         samples.append(sample.model_copy(update=fields))
-    return result.model_copy(update={"samples": samples})
+    return result.model_copy(
+        update={
+            "samples": samples,
+            "where": redact_report_filter(result.where),
+            "target_where": redact_report_filter(result.target_where),
+        }
+    )
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -241,7 +252,7 @@ def _run(args: argparse.Namespace) -> int:
         print(f"whydiff: error: {printable(redact(str(exc)))}", file=sys.stderr)
         log.debug("traceback", exc_info=True)
         return 2
-    report = _mask_sample_values(result)
+    report = _mask_report(result)
     print(report.model_dump_json(indent=2) if args.json else render_text(report))
     return 0 if result.status is Status.IDENTICAL else 1
 
