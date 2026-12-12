@@ -75,6 +75,27 @@ def test_redact_overlapping_password_matches(text: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        (
+            "postgresql://localhost:5432/db?application_name=a@b",
+            "postgresql://localhost:5432/db?application_name=a@b",
+        ),
+        (
+            "postgresql://user:secret@localhost:5432/db?application_name=a@b",
+            "postgresql://user:***@localhost:5432/db?application_name=a@b",
+        ),
+        (
+            "postgresql://localhost:5432/db?password=secret@x&application_name=a@b",
+            "postgresql://localhost:5432/db?password=***&application_name=a@b",
+        ),
+    ],
+)
+def test_at_sign_in_uri_query_is_outside_userinfo(uri: str, expected: str) -> None:
+    assert redact(f"could not connect: {uri} failed") == f"could not connect: {expected} failed"
+
+
+@pytest.mark.parametrize(
     ("argument", "echoed"),
     [
         ("postgresql://u:synth%3Avalue%40x@h/db", "synth:value@x"),

@@ -41,8 +41,19 @@ def _query_fields(text: str, start: int, end: int) -> Iterator[tuple[int, _Crede
 def _uri_password(text: str, start: int, end: int) -> _Credential | None:
     userinfo = USERINFO.match(text, start, end)
     if userinfo:
+        path = text.find("/", userinfo.end(), end)
+        if path >= 0:
+            end = path
+        query = text.find("?", userinfo.end(), end)
         # A malformed password with an unescaped @ must not be masked in pieces.
-        stop = text.rfind("@", userinfo.end(), end)
+        stop = text.rfind("@", userinfo.end(), end if query < 0 else query)
+        if (
+            stop < 0
+            and query >= 0
+            and userinfo["scheme"].lower() in ("postgresql", "postgres", "greenplum")
+        ):
+            # libpq can accept an unescaped '?' in userinfo before the path.
+            stop = text.rfind("@", query, end)
         if stop >= 0:
             return _Credential(userinfo.end(), stop, unquote(text[userinfo.end() : stop]))
     return None
@@ -157,13 +168,14 @@ def credential_context() -> Context:
 
 @contextmanager
 def credential_scope(
-    arguments: Sequence[str], *, password: str = ""
+    connections: Sequence[str], *, password: str = ""
 ) -> Generator[None, None, None]:
     """Keep known credentials for one invocation and discard them on exit."""
     token = KNOWN.set(frozenset())
     try:
         remember_credentials(
-            password, *(secret for arg in arguments for secret in _argument_secrets(arg))
+            password,
+            *(secret for connection in connections for secret in _argument_secrets(connection)),
         )
         yield
     finally:
