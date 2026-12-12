@@ -131,6 +131,8 @@ def test_cli_errors_hide_passwords(capsys: pytest.CaptureFixture[str]) -> None:
         "postgresql://user?tag:parser-secret@localhost/db",
         "postgresql://user name:parser-secret@localhost/db",
         "postgresql://u:parser-secret:part/with-slash@localhost/db",
+        "postgresql://u:parser-secret?part/with-slash@localhost/db",
+        "postgresql://u:parser-secret,part/with-slash@localhost/db",
     ],
 )
 def test_argparse_errors_hide_credentials(
@@ -144,21 +146,16 @@ def test_argparse_errors_hide_credentials(
     assert exc.value.code == 2
     assert captured.out == ""
     assert "usage: whydiff" in captured.err
+    assert "postgresql://" not in captured.err
     assert "parser-secret" not in captured.err and "key-secret" not in captured.err
 
 
 @pytest.mark.parametrize(
     ("uri", "expected"),
     [
-        ("postgresql://test:connection/secret@localhost/db", "***"),
-        ("postgresql://u:connection:secret/part@localhost/db", "***"),
         (
             "postgresql://user?tag:connection-secret@localhost/db",
             "postgresql://user?tag:***@localhost/db",
-        ),
-        (
-            "postgresql://user name:connection-secret@localhost/db",
-            "postgresql://user name:***@localhost/db",
         ),
         ("postgresql://localhost:5432/db@archive", "postgresql://localhost:5432/db@archive"),
         ("postgresql://[::1]:5432/db@archive", "postgresql://[::1]:5432/db@archive"),
@@ -172,7 +169,7 @@ def test_argparse_errors_hide_credentials(
         ),
     ],
 )
-def test_connection_error_handles_at_sign_after_slash(
+def test_connection_error_keeps_details_for_valid_uri(
     uri: str, expected: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.delenv("PGPASSWORD", raising=False)
@@ -186,8 +183,51 @@ def test_connection_error_handles_at_sign_after_slash(
     assert "connection:secret" not in captured.err and "connection-secret" not in captured.err
 
 
+@pytest.mark.parametrize("side", ["source", "target"])
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "postgresql://u:synthetic-secret/part@localhost/db",
+        "postgresql://u:synthetic:secret/part@localhost/db",
+        "postgresql://u:synthetic?secret/part@localhost/db",
+        "postgresql://u:synthetic,secret/part@localhost/db",
+    ],
+)
+def test_ambiguous_uri_connection_failure_hides_driver_details(
+    side: str, uri: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = Mock()
+    error = RuntimeError(f"driver-secret-fragment in {uri}")
+    connections = [error] if side == "source" else [source, error]
+    connect = Mock(side_effect=connections)
+    monkeypatch.setattr(cli, "connect", connect)
+    uris = [uri, "duckdb://"] if side == "source" else ["duckdb://", uri]
+
+    assert main(["diff", uris[0], "t", uris[1], "t", "-k", "id", "-vv"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"connect to the {side} PostgreSQL database" in captured.err
+    assert "connection URI" in captured.err
+    assert "synthetic" not in captured.err and "driver-secret-fragment" not in captured.err
+    assert "Traceback" not in captured.err
+    assert connect.call_count == (side == "target")
+    assert source.close.call_count == (side == "target")
+
+
+def test_connection_error_masks_raw_space_username(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    uri = "postgresql://user name:connection-secret@localhost/db"
+    monkeypatch.setattr(cli, "connect", Mock(side_effect=RuntimeError(f"cannot connect to {uri}")))
+
+    assert main(["diff", uri, "t", "duckdb://", "t", "-k", "id", "-vv"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "connection-secret" not in captured.err
+
+
 @pytest.mark.parametrize("failing_side", ["source", "target"])
-@pytest.mark.parametrize("user", ["u", "u?tag", "user name"])
+@pytest.mark.parametrize("user", ["u", "u?tag", "user%20name"])
 def test_connection_error_masks_both_uris_credentials(
     failing_side: str,
     user: str,
