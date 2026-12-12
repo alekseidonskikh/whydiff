@@ -7,6 +7,7 @@ from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from typing import Any
 
 from whydiff.log import get_logger
+from whydiff.security.redact import credential_context
 
 log = get_logger("engine")
 
@@ -32,7 +33,8 @@ def _both(parallel: bool, left: Any, right: Any, conns: Sequence[object] = ()) -
     if not parallel:
         return left(), right()
     with ThreadPoolExecutor(max_workers=2) as pool:
-        a, b = pool.submit(left), pool.submit(right)
+        a = pool.submit(credential_context().run, left)
+        b = pool.submit(credential_context().run, right)
         try:
             done, _ = wait((a, b), return_when=FIRST_EXCEPTION)
             for future in (a, b):

@@ -1,0 +1,193 @@
+"""Mask connection credentials in text without resolving a connection."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import Context
+from typing import NamedTuple
+from urllib.parse import quote, unquote
+
+from whydiff.security._redact_config import (
+    _DSN_ESCAPE,
+    _DSN_FIELD,
+    _KNOWN,
+    _MASK,
+    _PASSWORD_KEYS,
+    _QUERY_FIELD,
+    _URI,
+    _USERINFO,
+)
+
+
+class _Credential(NamedTuple):
+    start: int
+    end: int
+    value: str
+
+
+def _query_fields(text: str, start: int, end: int) -> Iterator[tuple[int, _Credential]]:
+    for field in _QUERY_FIELD.finditer(text, start, end):
+        if unquote(field["key"]).lower() in _PASSWORD_KEYS:
+            separator = text.find("&", field.end(), end)
+            stop = end if separator < 0 else separator
+            yield (
+                field.start("key"),
+                _Credential(field.end(), stop, unquote(text[field.end() : stop])),
+            )
+
+
+def _uri_password(text: str, start: int, end: int) -> _Credential | None:
+    userinfo = _USERINFO.match(text, start, end)
+    if userinfo:
+        # A malformed password with an unescaped @ must not be masked in pieces.
+        stop = text.rfind("@", userinfo.end(), end)
+        if stop >= 0:
+            return _Credential(userinfo.end(), stop, unquote(text[userinfo.end() : stop]))
+    return None
+
+
+def _dsn_value(text: str, start: int) -> _Credential:
+    end = start
+    delimiter = text[start : start + 1]
+    quoted = delimiter in ("'", '"')
+    stop_quote = None
+    if quoted:
+        end += 1
+    while end < len(text):
+        char = text[end]
+        if char == "\\":
+            end = min(end + 2, len(text))
+            continue
+        if quoted and char == delimiter:
+            quoted = False
+            stop_quote = end
+        elif not quoted and char.isspace():
+            break
+        end += 1
+    # Keep both the original and the decoded form. A trailing fragment after
+    # the closing quote is also masked because shell assignments allow it.
+    value = text[start:end]
+    if delimiter in ("'", '"'):
+        value = (
+            value[1:]
+            if stop_quote is None
+            else text[start + 1 : stop_quote] + text[stop_quote + 1 : end]
+        )
+    return _Credential(start, end, _DSN_ESCAPE.sub(r"\1", value))
+
+
+def _credentials(text: str) -> Iterator[_Credential]:
+    query_ends: dict[int, int] = {}
+    for uri in _URI.finditer(text):
+        password = _uri_password(text, uri.start(), uri.end())
+        if password is not None:
+            yield password
+        fragment = text.find("?", uri.start(), uri.end())
+        if fragment >= 0:
+            for key, field in _query_fields(text, fragment, uri.end()):
+                query_ends[key] = uri.end()
+                yield field
+
+    # Some driver errors quote only the URI's query parameters.
+    for token in re.finditer(r"\S+", text):
+        for key, field in _query_fields(text, token.start(), token.end()):
+            if key not in query_ends:
+                yield field
+
+    scanned_until = 0
+    for assignment in _DSN_FIELD.finditer(text):
+        if assignment.start() >= scanned_until:
+            field = _dsn_value(text, assignment.end())
+            # Ampersands delimit URI options but can belong to a DSN value.
+            if field.end > query_ends.get(assignment.start(), -1):
+                yield field
+                scanned_until = field.end
+
+
+def _argument_secrets(argument: str) -> Iterator[str]:
+    for field in _credentials(argument):
+        yield argument[field.start : field.end]
+        yield field.value
+    # An argv item has a known end even when an invalid URI contains spaces.
+    uri = _URI.search(argument)
+    if uri and uri.end() != len(argument):
+        password = _uri_password(argument, uri.start(), len(argument))
+        if password is not None:
+            yield password.value
+            yield argument[password.start : password.end]
+        query = argument.find("?", uri.start())
+        if query >= 0:
+            for _, field in _query_fields(argument, query, len(argument)):
+                yield field.value
+                yield argument[field.start : field.end]
+
+
+def remember_credentials(*values: str) -> None:
+    """Include values in the active scope, including common echoed forms."""
+    known = _KNOWN.get()
+    if known is None:
+        return
+    variants = set(known)
+    for value in values:
+        if value and value != _MASK:
+            variants.update(
+                (
+                    value,
+                    quote(value, safe="", errors="surrogatepass"),
+                    repr(value)[1:-1],
+                    value.replace("\\", "\\\\").replace("'", "\\'"),
+                    value.replace("'", "''"),
+                )
+            )
+    _KNOWN.set(frozenset(variants))
+
+
+def redaction_active() -> bool:
+    return _KNOWN.get() is not None
+
+
+def credential_context() -> Context:
+    """Carry the invocation's credentials into one worker thread."""
+    context = Context()
+    context.run(_KNOWN.set, _KNOWN.get())
+    return context
+
+
+@contextmanager
+def credential_scope(arguments: Sequence[str], *, password: str = "") -> Iterator[None]:
+    """Keep known credentials for one invocation and discard them on exit."""
+    token = _KNOWN.set(frozenset())
+    try:
+        remember_credentials(
+            password, *(secret for arg in arguments for secret in _argument_secrets(arg))
+        )
+        yield
+    finally:
+        _KNOWN.reset(token)
+
+
+def redact(text: str) -> str:
+    """Mask URI and DSN passwords and any credentials known to this invocation."""
+    spans = [(field.start, field.end) for field in _credentials(text)]
+    for value in _KNOWN.get() or ():
+        start = text.find(value)
+        while start >= 0:
+            spans.append((start, start + len(value)))
+            start = text.find(value, start + 1)
+
+    # Merge on the original text so partial matches cannot uncover a suffix.
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    parts: list[str] = []
+    offset = 0
+    for start, end in merged:
+        parts.extend((text[offset:start], _MASK))
+        offset = end
+    parts.append(text[offset:])
+    return "".join(parts)

@@ -7,18 +7,21 @@ The report goes to stdout; logs (``-v``, ``-vv``) and errors go to stderr.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from collections.abc import Sequence
+from typing import NoReturn
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from whydiff import __version__, defaults
 from whydiff.connectors import connect
 from whydiff.engine import diff_tables
-from whydiff.log import configure_logging, get_logger, printable, redact
+from whydiff.log import configure_logging, get_logger, printable
 from whydiff.normalize import NormalizationRules
 from whydiff.report import Status, render_text
+from whydiff.security.redact import credential_scope, redact
 
 
 def _split(values: Sequence[str] | None) -> list[str]:
@@ -31,8 +34,13 @@ log = get_logger("cli")
 VERBOSITY_ENV = "WHYDIFF_VERBOSITY"
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        super().error(printable(redact(message)))
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog="whydiff", description="Diff tables across databases and explain why they differ."
     )
     parser.add_argument("--version", action="version", version=f"whydiff {__version__}")
@@ -150,7 +158,35 @@ def _verbosity(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    with credential_scope(argv, password=os.environ.get("PGPASSWORD", "")):
+        return _run(_parser().parse_args(argv))
+
+
+def _report_data(value: object) -> object:
+    # Mask report data before JSON encoding so escaping and the schema survive.
+    if isinstance(value, BaseModel):
+        return {
+            name: item
+            if name in {"status", "row_comparison", "kind", "scope"}
+            else _report_data(item)
+            for name, item in value
+        }
+    if isinstance(value, dict):
+        fields: dict[str, object] = {}
+        for key, item in value.items():
+            label = redact(key)
+            # Distinct column names can mask to the same label in row samples.
+            while label in fields:
+                label += "*"
+            fields[label] = _report_data(item)
+        return fields
+    if isinstance(value, list):
+        return [_report_data(item) for item in value]
+    return redact(value) if isinstance(value, str) else value
+
+
+def _run(args: argparse.Namespace) -> int:
     configure_logging(_verbosity(args))
     try:
         rules = NormalizationRules(
@@ -164,7 +200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # the fields that can fail are named like their options, so the message names the flag
         for err in exc.errors():
             flag = "--" + str(err["loc"][0]).replace("_", "-")
-            print(f"whydiff: error: {flag}: {err['msg']}", file=sys.stderr)
+            print(f"whydiff: error: {flag}: {redact(err['msg'])}", file=sys.stderr)
         return 2
     try:
         options = {"statement_timeout": args.statement_timeout, "snapshot": not args.no_snapshot}
@@ -207,7 +243,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"whydiff: error: {printable(redact(str(exc)))}", file=sys.stderr)
         log.debug("traceback", exc_info=True)
         return 2
-    print(result.model_dump_json(indent=2) if args.json else render_text(result))
+    print(
+        json.dumps(_report_data(result), ensure_ascii=False, indent=2)
+        if args.json
+        else redact(render_text(result))
+    )
     return 0 if result.status is Status.IDENTICAL else 1
 
 

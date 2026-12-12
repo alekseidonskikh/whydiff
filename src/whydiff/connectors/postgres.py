@@ -1,14 +1,31 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from whydiff.dialects.postgres import ICU_LOWER, PostgresDialect
 from whydiff.log import get_logger
+from whydiff.security.redact import redaction_active, remember_credentials
+
+if TYPE_CHECKING:
+    from psycopg.pq.abc import PGconn
 
 log = get_logger("connect")
 
 APPLICATION_NAME = "whydiff"
+
+
+def _remember_libpq_credentials(pgconn: PGconn | None) -> None:
+    if pgconn is None or not redaction_active():
+        return
+    # libpq has already resolved service files and passfiles. Use only what
+    # it reports, including the saved handle of a failed attempt if available.
+    values = [pgconn.password]
+    values.extend(
+        option.val for option in pgconn.info if option.keyword == b"sslpassword" and option.val
+    )
+    remember_credentials(*(value.decode(errors="replace") for value in values))
+
 
 # Settings that change how Postgres prints values. The canonical forms avoid
 # relying on them, but OTHER columns are compared as plain ::text, so a user's
@@ -61,9 +78,14 @@ class PostgresConnector:
         # Never autocommit: READ ONLY is then a property of every transaction,
         # which a filter cannot undo. A session default could be, since
         # set_config() is an expression; a later query would then be writable.
-        self._conn = psycopg.connect(dsn, autocommit=False)
+        try:
+            self._conn = psycopg.connect(dsn, autocommit=False)
+        except psycopg.Error as exc:
+            _remember_libpq_credentials(exc.pgconn)
+            raise
         self._snapshot = snapshot
         try:
+            _remember_libpq_credentials(self._conn.pgconn)
             self._conn.read_only = True
             if snapshot:
                 self._conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ

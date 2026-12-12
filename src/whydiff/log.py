@@ -15,73 +15,17 @@ Logs go to stderr, so stdout stays clean for the report and ``--json``.
 from __future__ import annotations
 
 import logging
-import re
 import sys
+from copy import copy
 from typing import TextIO
-from urllib.parse import unquote
 
 from whydiff.constants import LOGGER_NAME, SQL_LOG_LIMIT
-
-# The password runs to the last @ of the URI: an unescaped @ in the password is
-# an error, but the message that reports it should not show the rest of it.
-_URI_PASSWORD = re.compile(
-    r"(?P<head>[a-z][a-z0-9+.-]*://[^:/@\s]*:)\S*(?P<tail>@)(?=[^@\s]*(?:\s|$))", re.I
-)
-# libpq allows escaped quotes, backslashes and spaces in DSN values. An
-# unterminated quoted value is hidden to the end of the message. Also accept
-# double quotes used in shell assignments of PGPASSWORD.
-_DSN_PASSWORD = re.compile(
-    r"(?P<head>\b(?:ssl|pg)?password\s*=\s*)"
-    r"(?:'(?:\\[\s\S]|[^'\\])*(?:'(?:\\[\s\S]|[^\s\\])*\\?|\\?\Z)|"
-    r'"(?:\\[\s\S]|[^"\\])*(?:"(?:\\[\s\S]|[^\s\\])*\\?|\\?\Z)|'
-    r"(?:\\[\s\S]|[^\s\\])+\\?)",
-    re.I,
-)
-_URI = re.compile(r"[a-z][a-z0-9+.-]*://\S+", re.I)
-_URI_PARAMETER = re.compile(r"(?P<head>[?&](?P<key>[^?&=\s]+)=)[^&\s]*")
-_PASSWORD_KEYS = {"password", "sslpassword", "pgpassword"}
-
-
-def _password_parameter(match: re.Match[str]) -> bool:
-    return unquote(match["key"]).lower() in _PASSWORD_KEYS
+from whydiff.security.redact import redact as redact
 
 
 def get_logger(name: str | None = None) -> logging.Logger:
     """The package logger, or a child of it (``whydiff.<name>``)."""
     return logging.getLogger(f"{LOGGER_NAME}.{name}" if name else LOGGER_NAME)
-
-
-def redact(text: str) -> str:
-    """Hide passwords in connection URIs, DSN parts and PGPASSWORD assignments."""
-    # Work on the original text so an overlapping URI/userinfo match cannot
-    # expose part of a password already matched by another rule.
-    spans = [(m.end("head"), m.start("tail")) for m in _URI_PASSWORD.finditer(text)]
-    uri_parameters: dict[int, int] = {}
-    for uri in _URI.finditer(text):
-        for param in _URI_PARAMETER.finditer(uri[0]):
-            if _password_parameter(param):
-                offset = uri.start()
-                uri_parameters[offset + param.start("key")] = uri.end()
-                spans.append((offset + param.end("head"), offset + param.end()))
-    # A URI parameter ends at &, but a libpq DSN value does not. Do not apply
-    # the DSN rule to a URI parameter unless it extends outside the URI token.
-    for match in _DSN_PASSWORD.finditer(text):
-        if match.end() > uri_parameters.get(match.start(), -1):
-            spans.append((match.end("head"), match.end()))
-    # An error message may contain just the query string, not the whole URI.
-    for param in _URI_PARAMETER.finditer(text):
-        if _password_parameter(param):
-            spans.append((param.end("head"), param.end()))
-
-    merged: list[tuple[int, int]] = []
-    for start, end in sorted(spans):
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
-        else:
-            merged.append((start, end))
-    for start, end in reversed(merged):
-        text = text[:start] + "***" + text[end:]
-    return text
 
 
 def printable(text: str) -> str:
@@ -100,11 +44,22 @@ class _SafeFormatter(logging.Formatter):
     """Hides passwords and escapes control characters in the whole record, traceback included."""
 
     def format(self, record: logging.LogRecord) -> str:
-        return printable(redact(super().format(record)))
+        # Leave other handlers' records alone and mask text before adding the
+        # formatter's metadata or assembling the traceback with the message.
+        record = copy(record)
+        record.msg = redact(record.getMessage())
+        record.args = ()
+        if record.exc_info and not record.exc_text:
+            record.exc_text = self.formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = redact(record.exc_text)
+        if record.stack_info:
+            record.stack_info = redact(record.stack_info)
+        return printable(super().format(record))
 
 
 def shorten_sql(sql: str, limit: int = SQL_LOG_LIMIT) -> str:
-    sql = " ".join(sql.split())
+    sql = " ".join(redact(sql).split())
     if len(sql) <= limit:
         return sql
     return f"{sql[:limit]} ... [{len(sql) - limit:,} more characters]"

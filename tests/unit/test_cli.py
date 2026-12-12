@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import runpy
 import sys
 from unittest.mock import Mock, call
@@ -9,7 +10,7 @@ import pytest
 from whydiff import cli
 from whydiff.cli import main
 from whydiff.normalize.rules import NormalizationRules
-from whydiff.report.models import BucketStats, DiffResult, RowCounts, SchemaDiff, Status
+from whydiff.report.models import BucketStats, DiffResult, RowCounts, RowSample, SchemaDiff, Status
 
 
 def _result() -> DiffResult:
@@ -119,6 +120,79 @@ def test_cli_errors_hide_passwords(capsys: pytest.CaptureFixture[str]) -> None:
     err = capsys.readouterr().err
     assert code == 2
     assert "s3cr3t" not in err and "Unsupported" in err
+
+
+@pytest.mark.parametrize("extra", [[], ["--max-rows"]])
+def test_argparse_errors_hide_credentials(
+    extra: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = ["diff", "duckdb://", "t", "duckdb://", "t", "-k", "id"]
+    uri = "postgresql://test:parser-secret%40test@localhost/test?sslpassword=key-secret"
+    with pytest.raises(SystemExit) as exc:
+        main([*args, *extra, uri])
+
+    captured = capsys.readouterr()
+    assert exc.value.code == 2
+    assert captured.out == ""
+    assert "usage: whydiff" in captured.err
+    assert "parser-secret" not in captured.err and "key-secret" not in captured.err
+
+
+@pytest.mark.parametrize("failing_side", ["source", "target"])
+def test_connection_error_masks_both_uris_credentials(
+    failing_side: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source, target = Mock(), Mock()
+    error = RuntimeError("connect failed for synth-source@home and synth-target&key")
+    connections = [error, target] if failing_side == "source" else [source, error]
+    monkeypatch.setattr(cli, "connect", Mock(side_effect=connections))
+    args = [
+        "diff",
+        "postgresql://u:synth-source%40home@localhost/db",
+        "t",
+        "postgresql://localhost/db?sslpassword=synth-target%26key",
+        "t",
+        "-k",
+        "id",
+        "-vv",
+    ]
+    assert main(args) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "connect failed for *** and ***" in captured.err
+    assert "Traceback" in captured.err
+    assert "synth-source" not in captured.err and "synth-target" not in captured.err
+    assert source.close.call_count == (failing_side == "target")
+
+
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_report_masks_credentials_without_changing_result(
+    output_format: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret = "synth-credential'\\value"
+    monkeypatch.setenv("PGPASSWORD", secret)
+    result = _result()
+    result.where = f"note <> {secret!r}"
+    result.target_where = f"tag = '{secret}'"
+    result.samples.append(RowSample(kind="removed", key={secret: "1", "***": "2"}))
+    monkeypatch.setattr(cli, "connect", Mock())
+    monkeypatch.setattr(cli, "diff_tables", Mock(return_value=result))
+    args = ["diff", "duckdb://", "src", "duckdb://", "tgt", "-k", "id"]
+    if output_format == "json":
+        args.append("--json")
+
+    assert main(args) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "synth-credential" not in captured.out
+    assert result.target_where == f"tag = '{secret}'"
+    if output_format == "json":
+        data = json.loads(captured.out)
+        assert data["status"] == "identical"
+        assert data["target_where"] == "tag = '***'"
+        assert data["samples"][0]["key"] == {"***": "1", "****": "2"}
+    else:
+        assert "IDENTICAL" in captured.out and "tag = '***'" in captured.out
 
 
 def test_cli_names_the_flag_of_a_bad_value(capsys: pytest.CaptureFixture[str]) -> None:

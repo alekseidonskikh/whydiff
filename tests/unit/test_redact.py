@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from whydiff.log import redact
+from whydiff.security.redact import credential_scope, remember_credentials
 
 
 @pytest.mark.parametrize(
@@ -71,3 +72,37 @@ def test_redact_distinguishes_uri_and_dsn(text: str, expected: str) -> None:
 def test_redact_overlapping_password_matches(text: str) -> None:
     masked = redact(text)
     assert "secret" not in masked and "hidden" not in masked
+
+
+@pytest.mark.parametrize(
+    ("argument", "echoed"),
+    [
+        ("postgresql://u:synth%3Avalue%40x@h/db", "synth:value@x"),
+        ("postgresql://h/db?%73slpassword=synth%26value&user=me", "synth&value"),
+        ("postgresql://h/db?password=synth+value", "synth+value"),
+        (r"host=h password='synth\' value\\test' user=u", "synth' value\\test"),
+        (r"host=h sslpassword=synth\ value user=u", "synth value"),
+        ("postgresql://u:synth value@h/db", "synth value"),
+    ],
+)
+def test_credential_scope_masks_echoed_decoded_values(argument: str, echoed: str) -> None:
+    with credential_scope([argument]):
+        assert redact(f"driver said {echoed}") == "driver said ***"
+
+
+def test_known_credentials_are_discarded_after_errors_and_nested_runs() -> None:
+    with pytest.raises(RuntimeError, match="failed"), credential_scope([], password="outer-secret"):
+        remember_credentials("extra-secret")
+        with credential_scope([], password="inner-secret"):
+            assert redact("inner-secret outer-secret") == "*** outer-secret"
+        assert redact("inner-secret outer-secret extra-secret") == "inner-secret *** ***"
+        raise RuntimeError("failed")
+
+    text = "outer-secret extra-secret inner-secret"
+    assert redact(text) == text
+
+
+def test_known_credentials_mask_overlapping_values() -> None:
+    with credential_scope([]):
+        remember_credentials("abc", "bcdef")
+        assert redact("abcdef") == "***"
