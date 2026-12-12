@@ -123,11 +123,17 @@ def test_cli_errors_hide_passwords(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 @pytest.mark.parametrize("extra", [[], ["--max-rows"]])
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "postgresql://test:parser-secret%40test@localhost/test?sslpassword=key-secret",
+        "postgresql://test:parser-secret/with-slash@localhost/test",
+    ],
+)
 def test_argparse_errors_hide_credentials(
-    extra: list[str], capsys: pytest.CaptureFixture[str]
+    extra: list[str], uri: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     args = ["diff", "duckdb://", "t", "duckdb://", "t", "-k", "id"]
-    uri = "postgresql://test:parser-secret%40test@localhost/test?sslpassword=key-secret"
     with pytest.raises(SystemExit) as exc:
         main([*args, *extra, uri])
 
@@ -136,6 +142,30 @@ def test_argparse_errors_hide_credentials(
     assert captured.out == ""
     assert "usage: whydiff" in captured.err
     assert "parser-secret" not in captured.err and "key-secret" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        ("postgresql://test:connection/secret@localhost/db", "***"),
+        ("postgresql://localhost:5432/db@archive", "postgresql://localhost:5432/db@archive"),
+        (
+            "postgresql://localhost:%35%34%33%32/db@archive",
+            "postgresql://localhost:%35%34%33%32/db@archive",
+        ),
+    ],
+)
+def test_connection_error_handles_at_sign_after_slash(
+    uri: str, expected: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("PGPASSWORD", raising=False)
+    monkeypatch.setattr(cli, "connect", Mock(side_effect=RuntimeError(f"cannot connect to {uri}")))
+
+    assert main(["diff", uri, "t", "duckdb://", "t", "-k", "id", "-vv"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"cannot connect to {expected}" in captured.err
+    assert "connection/secret" not in captured.err
 
 
 @pytest.mark.parametrize("failing_side", ["source", "target"])
@@ -186,7 +216,9 @@ def test_report_preserves_counts_names_and_filters(
     result.removed = 12
     result.changed = 101
     result.where = "password = 1"
-    result.samples.append(RowSample(kind="removed", key={"id": "42", "postgres": "1"}))
+    result.samples.append(
+        RowSample(kind="removed", key={"id": "12", "postgres": "postgresql", "qty": "10"})
+    )
     monkeypatch.setattr(cli, "connect", Mock())
     monkeypatch.setattr(cli, "diff_tables", Mock(return_value=result))
     args = ["diff", source_uri, "orders", "duckdb://", "tgt", "-k", "id", "--where", result.where]
@@ -196,20 +228,19 @@ def test_report_preserves_counts_names_and_filters(
     assert main(args) == 1
     captured = capsys.readouterr()
     assert captured.err == ""
-    expected_sample_value = "***" if secret_origin == "uri" else "1"
     if output_format == "json":
         data = json.loads(captured.out)
         assert data["source"] == "postgres:orders"
         assert data["counts"] == {"source": 1200, "target": 1198}
         assert (data["removed"], data["changed"]) == (12, 101)
         assert data["where"] == "password = 1"
-        assert data["samples"][0]["key"] == {"id": "42", "postgres": expected_sample_value}
+        assert data["samples"][0]["key"] == {"id": "12", "postgres": "postgresql", "qty": "10"}
     else:
         assert "source   postgres:orders" in captured.out
         assert "rows     1,200 vs 1,198  (-2)" in captured.out
         assert "removed  12   " in captured.out and "changed  101" in captured.out
         assert "where    password = 1" in captured.out
-        assert f"postgres={expected_sample_value!r}" in captured.out
+        assert "id='12', postgres='postgresql', qty='10'" in captured.out
 
 
 @pytest.mark.parametrize("flag", ["--where", "--target-where"])

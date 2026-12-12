@@ -148,11 +148,15 @@ an incomplete comparison and suggests a larger budget when nothing fits.
   `PGPASSWORD` is supported by libpq, but process environments may be visible
   to other processes.
 - Only the CLI collects credentials for the current invocation, including
-  credentials that libpq exposes through the driver. The CLI masks known
+  credentials that libpq exposes through the driver. It masks known
   credentials and recognized URI and DSN passwords (including
-  `sslpassword`) in errors, logs, traces and row sample values. Text and
-  JSON reports keep counts, names, filters and diagnoses intact. Process
-  arguments remain visible to the operating system.
+  `sslpassword`) in errors, logs and tracebacks. In row samples and values
+  quoted by diagnoses, it masks explicit URI and DSN passwords of any
+  length. Plain credentials are masked at token boundaries if the password
+  has at least eight characters before encoding. Short passwords can still
+  appear as ordinary data. Counts, names, filters and diagnostic statistics
+  keep their original values. Encode a slash in a URI password as `%2F`.
+  Process arguments remain visible to the operating system.
 - For remote PostgreSQL use `sslmode=verify-full` with a trusted CA and a
   matching hostname. `sslmode=require` requires encryption but does not
   reliably verify server identity. Unencrypted remote connections currently
