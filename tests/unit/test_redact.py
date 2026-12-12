@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from whydiff.log import redact
-from whydiff.security.redact import credential_scope, remember_credentials
+from whydiff.security.redact import credential_scope, redact_report_value, remember_credentials
 
 
 @pytest.mark.parametrize(
@@ -127,3 +127,23 @@ def test_known_credentials_mask_overlapping_values() -> None:
     with credential_scope([]):
         remember_credentials("abc", "bcdef")
         assert redact("abcdef") == "***"
+
+
+def test_report_password_length_uses_the_decoded_value() -> None:
+    with credential_scope(["postgresql://u:%25%25%25@h/db"]):
+        assert redact("echo %25%25%25") == "echo ***"
+        assert redact_report_value("echo %25%25%25") == "echo %25%25%25"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("postgresql://u:2@h/db", "postgresql://u:***@h/db"),
+        ("host=db sslpassword=2", "host=db sslpassword=***"),
+        ("postgresql", "postgresql"),
+        ("using postgres today", "using *** today"),
+    ],
+)
+def test_report_masks_explicit_credentials_and_long_tokens(text: str, expected: str) -> None:
+    with credential_scope([], password="postgres"):
+        assert redact_report_value(text) == expected

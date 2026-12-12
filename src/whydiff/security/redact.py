@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import Context
 from typing import NamedTuple
@@ -14,10 +14,13 @@ from whydiff.security.redact_config import (
     DSN_FIELD,
     KNOWN,
     MASK,
+    MIN_REPORT_SECRET_LENGTH,
     PASSWORD_KEYS,
+    POSTGRES_SCHEMES,
     QUERY_FIELD,
     URI,
     USERINFO,
+    KnownCredentials,
 )
 
 
@@ -47,11 +50,7 @@ def _uri_password(text: str, start: int, end: int) -> _Credential | None:
         query = text.find("?", userinfo.end(), end)
         # A malformed password with an unescaped @ must not be masked in pieces.
         stop = text.rfind("@", userinfo.end(), end if query < 0 else query)
-        if (
-            stop < 0
-            and query >= 0
-            and userinfo["scheme"].lower() in ("postgresql", "postgres", "greenplum")
-        ):
+        if stop < 0 and query >= 0 and userinfo["scheme"].lower() in POSTGRES_SCHEMES:
             # libpq can accept an unescaped '?' in userinfo before the path.
             stop = text.rfind("@", query, end)
         if stop >= 0:
@@ -117,32 +116,58 @@ def _credentials(text: str) -> Iterator[_Credential]:
                 scanned_until = field.end
 
 
-def _argument_secrets(argument: str) -> Iterator[str]:
+def _ambiguous_postgres_uri(argument: str, start: int) -> bool:
+    userinfo = USERINFO.match(argument, start)
+    if userinfo is None or userinfo["scheme"].lower() not in POSTGRES_SCHEMES:
+        return False
+    port, _, path = argument[userinfo.end() :].partition("?")[0].partition("/")
+    port_number = unquote(port).strip().removeprefix("+")
+    # A nonnumeric port with an @ in the path can be an unescaped password.
+    # Keep the whole argument out of errors without masking valid database paths.
+    return (
+        "@" in path
+        and bool(port)
+        and not port_number.isdecimal()
+        and not any(separator in port for separator in ":,@]")
+    )
+
+
+def _argument_secrets(argument: str) -> Iterator[tuple[str, str]]:
     for field in _credentials(argument):
-        yield argument[field.start : field.end]
-        yield field.value
-    # An argv item has a known end even when an invalid URI contains spaces.
+        yield field.value, argument[field.start : field.end]
     uri = URI.search(argument)
-    if uri and uri.end() != len(argument):
+    if uri is None:
+        return
+    if _ambiguous_postgres_uri(argument, uri.start()):
+        raw_uri = argument[uri.start() :]
+        yield raw_uri, raw_uri
+    # An argv item has a known end even when an invalid URI contains spaces.
+    if uri.end() != len(argument):
         password = _uri_password(argument, uri.start(), len(argument))
         if password is not None:
-            yield password.value
-            yield argument[password.start : password.end]
+            yield password.value, argument[password.start : password.end]
         query = argument.find("?", uri.start())
         if query >= 0:
             for _, field in _query_fields(argument, query, len(argument)):
-                yield field.value
-                yield argument[field.start : field.end]
+                yield field.value, argument[field.start : field.end]
 
 
 def remember_credentials(*values: str) -> None:
     """Include values in the active scope, including common echoed forms."""
+    _remember_credentials((value, value) for value in values)
+
+
+def _remember_credentials(credentials: Iterable[tuple[str, str]]) -> None:
     known = KNOWN.get()
     if known is None:
         return
-    variants = set(known)
-    for value in values:
-        if value and value != MASK:
+    values = set(known.values)
+    report_values = set(known.report_values)
+    for decoded, raw in credentials:
+        variants: set[str] = set()
+        for value in (decoded, raw):
+            if not value or value == MASK:
+                continue
             variants.update(
                 (
                     value,
@@ -152,7 +177,10 @@ def remember_credentials(*values: str) -> None:
                     value.replace("'", "''"),
                 )
             )
-    KNOWN.set(frozenset(variants))
+        values.update(variants)
+        if len(decoded) >= MIN_REPORT_SECRET_LENGTH:
+            report_values.update(variants)
+    KNOWN.set(KnownCredentials(frozenset(values), frozenset(report_values)))
 
 
 def redaction_active() -> bool:
@@ -171,11 +199,13 @@ def credential_scope(
     connections: Sequence[str], *, password: str = ""
 ) -> Generator[None, None, None]:
     """Keep known credentials for one invocation and discard them on exit."""
-    token = KNOWN.set(frozenset())
+    token = KNOWN.set(KnownCredentials())
     try:
-        remember_credentials(
-            password,
-            *(secret for connection in connections for secret in _argument_secrets(connection)),
+        _remember_credentials(
+            (
+                (password, password),
+                *(secret for connection in connections for secret in _argument_secrets(connection)),
+            )
         )
         yield
     finally:
@@ -184,8 +214,26 @@ def credential_scope(
 
 def redact(text: str) -> str:
     """Mask URI and DSN passwords and any credentials known to this invocation."""
+    known = KNOWN.get()
+    return _redact(text, known.values if known is not None else ())
+
+
+def redact_report_value(value: str | None) -> str | None:
+    """Mask credentials in CLI report values while preserving ordinary data."""
+    known = KNOWN.get()
+    if value is None or known is None:
+        return value
+    return _redact(value, known.report_values, whole_tokens=True)
+
+
+def _redact(text: str, values: Iterable[str], *, whole_tokens: bool = False) -> str:
     spans = [(field.start, field.end) for field in _credentials(text)]
-    for value in KNOWN.get() or ():
+    for value in values:
+        if whole_tokens:
+            spans.extend(
+                match.span() for match in re.finditer(rf"(?<!\w){re.escape(value)}(?!\w)", text)
+            )
+            continue
         start = text.find(value)
         while start >= 0:
             spans.append((start, start + len(value)))

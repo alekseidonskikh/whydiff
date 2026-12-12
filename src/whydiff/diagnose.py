@@ -39,6 +39,7 @@ from whydiff.model import TIMESTAMP_FAMILIES, TypeFamily
 from whydiff.model import Row as Row
 from whydiff.normalize.reference import round_sig, sci_digits
 from whydiff.report.models import Diagnosis
+from whydiff.security.redact import redact_report_value
 
 log = get_logger("diagnose")
 
@@ -511,6 +512,7 @@ def _concentration(
         whole = max(others) - min(others)
         if inside == 0 and (i < n_keys or (whole > 0 and span <= whole * 0.1)):
             what = "a contiguous range" if i < n_keys else "a narrow window"
+            left, right = redact_report_value(low[1]), redact_report_value(high[1])
             found.append(
                 Diagnosis(
                     kind="range",
@@ -518,7 +520,7 @@ def _concentration(
                     column=names[i],
                     rows=n,
                     of_rows=n,
-                    message=f"{noun} all have {names[i]} in {low[1]} .. {high[1]}"
+                    message=f"{noun} all have {names[i]} in {left} .. {right}"
                     f" ({what} with no unchanged rows)",
                 )
             )
@@ -536,7 +538,8 @@ def _concentration(
         base = sum(1 for row in unchanged if row[i] == value)
         share, base_share = count / n, base / len(unchanged) if unchanged else 1.0
         if share >= 0.9 and base_share <= 0.5 and len(unchanged) >= defaults.CONCENTRATION_MIN_ROWS:
-            shown = "NULL" if value is None else repr(value)
+            display_value = redact_report_value(value) if isinstance(value, str) else value
+            shown = "NULL" if display_value is None else repr(display_value)
             found.append(
                 Diagnosis(
                     kind="concentrated",

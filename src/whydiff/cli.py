@@ -20,7 +20,7 @@ from whydiff.engine import diff_tables
 from whydiff.log import configure_logging, get_logger, printable
 from whydiff.normalize import NormalizationRules
 from whydiff.report import DiffResult, Status, render_text
-from whydiff.security.redact import credential_scope, redact
+from whydiff.security.redact import credential_scope, redact, redact_report_value
 from whydiff.security.redact_config import URI
 
 
@@ -172,9 +172,7 @@ def _mask_sample_values(result: DiffResult) -> DiffResult:
     for sample in result.samples:
         # Mask values before rendering so column names and counts stay usable.
         fields = {
-            field: {
-                name: redact(value) if value is not None else None for name, value in values.items()
-            }
+            field: {name: redact_report_value(value) for name, value in values.items()}
             for field, values in (
                 ("key", sample.key),
                 ("source", sample.source),

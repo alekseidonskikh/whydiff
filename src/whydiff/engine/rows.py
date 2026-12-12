@@ -12,6 +12,7 @@ from whydiff import defaults
 from whydiff.diagnose import Affected
 from whydiff.model import TIMESTAMP_FAMILIES, Row, TypeFamily
 from whydiff.report.models import ColumnChange, Diagnosis, DiffResult, RowSample
+from whydiff.security.redact import redact_report_value
 
 _RowGroup = Row | Counter[Row]
 
@@ -160,7 +161,7 @@ def _duplicate_row_diagnoses(
             share >= defaults.DIAGNOSIS_MIN_SHARE
             and background <= defaults.CONCENTRATION_MAX_BASE_SHARE
         ):
-            shown = "NULL" if value is None else repr(value)
+            shown = "NULL" if value is None else repr(redact_report_value(value))
             found.append(
                 Diagnosis(
                     kind="concentrated",

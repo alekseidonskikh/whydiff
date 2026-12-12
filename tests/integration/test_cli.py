@@ -47,3 +47,35 @@ def test_cli_json_result(duckdb_uri: str, capsys: pytest.CaptureFixture[str]) ->
     assert result.samples[0].source == {"id": "2", "value": "b"}
     assert result.samples[0].target == {"id": "2", "value": "c"}
     assert captured.err == ""
+
+
+@pytest.mark.duckdb
+@pytest.mark.parametrize(("secret", "shown"), [("2", "2"), ("synthetic-secret", "***")])
+def test_cli_masks_only_credentials_in_diagnosis_values(
+    secret: str,
+    shown: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("PGPASSWORD", secret)
+    path = duckdb_file(
+        tmp_path,
+        "create table src as select id, "
+        f"case when id < 15 then '{secret}' else 'other' end as label "
+        "from range(10, 30) t(id); "
+        "create table tgt as select id, case when id < 15 then 'changed' else label end as label "
+        "from src",
+    )
+    uri = f"duckdb://{path}"
+    args = ["diff", uri, "src", uri, "tgt", "-k", "id", "--samples", "0", "--json", "-q"]
+
+    assert main(args) == 1
+    captured = capsys.readouterr()
+    result = DiffResult.model_validate_json(captured.out)
+    [diagnosis] = [item for item in result.diagnoses if item.kind == "concentrated"]
+    assert diagnosis.message == (
+        f"100% of rows with a changed label have label = '{shown}' (vs 0% of unchanged rows)"
+    )
+    assert (result.changed, diagnosis.rows, diagnosis.of_rows) == (5, 5, 5)
+    assert captured.err == ""
