@@ -13,6 +13,12 @@ USERINFO = re.compile(r"(?P<scheme>[a-z][a-z0-9+.-]*)://[^:/?@\s]*:", re.I)
 QUERY_FIELD = re.compile(r"[?&](?P<key>[^?&=\s]+)=")
 DSN_FIELD = re.compile(r"\b(?:ssl|pg)?password\s*=\s*", re.I)
 DSN_ESCAPE = re.compile(r"\\([\s\S])")
+SQL_FILTER_QUOTED = re.compile(
+    r"(?<![\w$])[Ee]'(?:\\.|''|[^'\\])*'"
+    r"|'(?:''|[^'])*'"
+    r'|"(?:[^"]|"")*"',
+    re.DOTALL,
+)
 
 
 class KnownCredentials(NamedTuple):

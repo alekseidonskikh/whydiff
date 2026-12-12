@@ -128,6 +128,9 @@ def test_cli_errors_hide_passwords(capsys: pytest.CaptureFixture[str]) -> None:
     [
         "postgresql://test:parser-secret%40test@localhost/test?sslpassword=key-secret",
         "postgresql://test:parser-secret/with-slash@localhost/test",
+        "postgresql://user?tag:parser-secret@localhost/db",
+        "postgresql://user name:parser-secret@localhost/db",
+        "postgresql://u:parser-secret:part/with-slash@localhost/db",
     ],
 )
 def test_argparse_errors_hide_credentials(
@@ -148,8 +151,21 @@ def test_argparse_errors_hide_credentials(
     ("uri", "expected"),
     [
         ("postgresql://test:connection/secret@localhost/db", "***"),
+        ("postgresql://u:connection:secret/part@localhost/db", "***"),
+        (
+            "postgresql://user?tag:connection-secret@localhost/db",
+            "postgresql://user?tag:***@localhost/db",
+        ),
+        (
+            "postgresql://user name:connection-secret@localhost/db",
+            "postgresql://user name:***@localhost/db",
+        ),
         ("postgresql://localhost:5432/db@archive", "postgresql://localhost:5432/db@archive"),
         ("postgresql://[::1]:5432/db@archive", "postgresql://[::1]:5432/db@archive"),
+        (
+            "postgresql://localhost:5432,[::1]:5433/db@archive",
+            "postgresql://localhost:5432,[::1]:5433/db@archive",
+        ),
         (
             "postgresql://localhost:%35%34%33%32/db@archive",
             "postgresql://localhost:%35%34%33%32/db@archive",
@@ -167,11 +183,16 @@ def test_connection_error_handles_at_sign_after_slash(
     assert captured.out == ""
     assert f"cannot connect to {expected}" in captured.err
     assert "connection/secret" not in captured.err
+    assert "connection:secret" not in captured.err and "connection-secret" not in captured.err
 
 
 @pytest.mark.parametrize("failing_side", ["source", "target"])
+@pytest.mark.parametrize("user", ["u", "u?tag", "user name"])
 def test_connection_error_masks_both_uris_credentials(
-    failing_side: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    failing_side: str,
+    user: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     source, target = Mock(), Mock()
     error = RuntimeError("connect failed for synth-source@home and synth-target&key")
@@ -179,7 +200,7 @@ def test_connection_error_masks_both_uris_credentials(
     monkeypatch.setattr(cli, "connect", Mock(side_effect=connections))
     args = [
         "diff",
-        "postgresql://u:synth-source%40home@localhost/db",
+        f"postgresql://{user}:synth-source%40home@localhost/db",
         "t",
         "postgresql://localhost/db?sslpassword=synth-target%26key",
         "t",
@@ -301,6 +322,52 @@ def test_report_masks_credentials_without_changing_result(
     else:
         assert "DIFFERENT" in captured.out
         assert "id='key-***'  value: 'old ***' -> 'new ***'" in captured.out
+
+
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_report_masks_filter_credentials_without_changing_sql(
+    output_format: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("PGPASSWORD", "2")
+    uri = "postgresql://u:synthetic%27secret@localhost/db"
+    where = "note = 'before synthetic''secret' AND password = 2"
+    target_where = r"""note = E'synthetic\'secret' AND "2" = '2'"""
+    result = _result()
+    result.where = where
+    result.target_where = target_where
+    diff = Mock(return_value=result)
+    monkeypatch.setattr(cli, "connect", Mock())
+    monkeypatch.setattr(cli, "diff_tables", diff)
+    args = [
+        "diff",
+        uri,
+        "src",
+        uri,
+        "tgt",
+        "-k",
+        "id",
+        "--where",
+        where,
+        "--target-where",
+        target_where,
+    ]
+    if output_format == "json":
+        args.append("--json")
+
+    assert main(args) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "synthetic" not in captured.out
+    assert diff.call_args.kwargs["where"] == result.where == where
+    assert diff.call_args.kwargs["target_where"] == result.target_where == target_where
+    display_where = "note = 'before ***' AND password = 2"
+    display_target = """note = E'***' AND "2" = '***'"""
+    if output_format == "json":
+        data = json.loads(captured.out)
+        assert (data["where"], data["target_where"]) == (display_where, display_target)
+    else:
+        assert f"where    {display_where}" in captured.out
+        assert f"target   where {display_target}" in captured.out
 
 
 def test_cli_names_the_flag_of_a_bad_value(capsys: pytest.CaptureFixture[str]) -> None:

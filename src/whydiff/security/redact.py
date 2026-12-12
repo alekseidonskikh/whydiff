@@ -18,6 +18,7 @@ from whydiff.security.redact_config import (
     PASSWORD_KEYS,
     POSTGRES_SCHEMES,
     QUERY_FIELD,
+    SQL_FILTER_QUOTED,
     URI,
     USERINFO,
     KnownCredentials,
@@ -42,20 +43,33 @@ def _query_fields(text: str, start: int, end: int) -> Iterator[tuple[int, _Crede
 
 
 def _uri_password(text: str, start: int, end: int) -> _Credential | None:
-    userinfo = USERINFO.match(text, start, end)
-    if userinfo:
-        path = text.find("/", userinfo.end(), end)
-        if path >= 0:
-            end = path
-        query = text.find("?", userinfo.end(), end)
-        # A malformed password with an unescaped @ must not be masked in pieces.
-        stop = text.rfind("@", userinfo.end(), end if query < 0 else query)
-        if stop < 0 and query >= 0 and userinfo["scheme"].lower() in POSTGRES_SCHEMES:
-            # libpq can accept an unescaped '?' in userinfo before the path.
-            stop = text.rfind("@", query, end)
-        if stop >= 0:
-            return _Credential(userinfo.end(), stop, unquote(text[userinfo.end() : stop]))
-    return None
+    scheme_end = text.index("://", start, end)
+    authority = scheme_end + 3
+    path = text.find("/", authority, end)
+    if path >= 0:
+        end = path
+    if text[start:scheme_end].lower() in POSTGRES_SCHEMES:
+        # libpq looks for @ before the path, allowing ? and, on older versions,
+        # spaces in userinfo. The first colon before @ starts the password.
+        first_at = text.find("@", authority, end)
+        if first_at < 0:
+            return None
+        colon = text.find(":", authority, first_at)
+        if colon < 0:
+            return None
+        password_start = colon + 1
+        query_start = first_at + 1
+    else:
+        userinfo = USERINFO.match(text, start, end)
+        if userinfo is None:
+            return None
+        password_start = query_start = userinfo.end()
+    query = text.find("?", query_start, end)
+    # A malformed password with an unescaped @ must not be masked in pieces.
+    stop = text.rfind("@", password_start, end if query < 0 else query)
+    if stop < 0:
+        return None
+    return _Credential(password_start, stop, unquote(text[password_start:stop]))
 
 
 def _dsn_value(text: str, start: int) -> _Credential:
@@ -91,13 +105,24 @@ def _dsn_value(text: str, start: int) -> _Credential:
 def _credentials(text: str) -> Iterator[_Credential]:
     query_ends: dict[int, int] = {}
     for uri in URI.finditer(text):
-        password = _uri_password(text, uri.start(), uri.end())
+        end = uri.end()
+        password = _uri_password(text, uri.start(), end)
+        # A standalone PostgreSQL URI can contain whitespace in userinfo.
+        # Keep the whitespace boundary for URI tokens in surrounding text.
+        if password is None and uri.start() == 0 and end < len(text):
+            candidate = _uri_password(text, 0, len(text))
+            if (
+                candidate is not None
+                and candidate.end >= end
+                and not any(char.isspace() for char in text[candidate.end :])
+            ):
+                password, end = candidate, len(text)
         if password is not None:
             yield password
-        fragment = text.find("?", uri.start(), uri.end())
+        fragment = text.find("?", uri.start(), end)
         if fragment >= 0:
-            for key, field in _query_fields(text, fragment, uri.end()):
-                query_ends[key] = uri.end()
+            for key, field in _query_fields(text, fragment, end):
+                query_ends[key] = end
                 yield field
 
     # Some driver errors quote only the URI's query parameters.
@@ -117,10 +142,13 @@ def _credentials(text: str) -> Iterator[_Credential]:
 
 
 def _ambiguous_postgres_uri(argument: str, start: int) -> bool:
-    userinfo = USERINFO.match(argument, start)
-    if userinfo is None or userinfo["scheme"].lower() not in POSTGRES_SCHEMES:
+    scheme_end = argument.index("://", start)
+    if argument[start:scheme_end].lower() not in POSTGRES_SCHEMES:
         return False
-    port, _, path = argument[userinfo.end() :].partition("?")[0].partition("/")
+    authority, _, path = argument[scheme_end + 3 :].partition("?")[0].partition("/")
+    if authority.startswith("["):
+        return False  # Colons in a bracketed IPv6 address are not port separators.
+    _, _, port = authority.partition(":")
     port_number = unquote(port).strip().removeprefix("+")
     # A nonnumeric port with an @ in the path can be an unescaped password.
     # Keep the whole argument out of errors without masking valid database paths.
@@ -128,7 +156,7 @@ def _ambiguous_postgres_uri(argument: str, start: int) -> bool:
         "@" in path
         and bool(port)
         and not port_number.isdecimal()
-        and not any(separator in port for separator in ":,@]")
+        and not any(separator in authority for separator in ",@")
     )
 
 
@@ -226,8 +254,27 @@ def redact_report_value(value: str | None) -> str | None:
     return _redact(value, known.report_values, whole_tokens=True)
 
 
-def _redact(text: str, values: Iterable[str], *, whole_tokens: bool = False) -> str:
-    spans = [(field.start, field.end) for field in _credentials(text)]
+def redact_report_filter(value: str | None) -> str | None:
+    """Mask known credentials in SQL string literals for CLI display."""
+    known = KNOWN.get()
+    if value is None or known is None or not known.values:
+        return value
+
+    def replace_literal(match: re.Match[str]) -> str:
+        literal = match[0]
+        if literal.startswith('"'):
+            return literal  # Quoted identifiers can contain single quotes.
+        start = 1 if literal.startswith("'") else 2
+        body = _redact(literal[start:-1], known.values, whole_tokens=True, structural=False)
+        return f"{literal[:start]}{body}'"
+
+    return SQL_FILTER_QUOTED.sub(replace_literal, value)
+
+
+def _redact(
+    text: str, values: Iterable[str], *, whole_tokens: bool = False, structural: bool = True
+) -> str:
+    spans = [(field.start, field.end) for field in _credentials(text)] if structural else []
     for value in values:
         if whole_tokens:
             spans.extend(
