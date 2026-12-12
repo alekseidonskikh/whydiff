@@ -5,6 +5,7 @@ import io
 import pytest
 
 from whydiff.log import configure_logging, get_logger, printable, redact, shorten_sql
+from whydiff.security.redact import credential_scope
 
 
 @pytest.mark.parametrize(
@@ -31,6 +32,13 @@ def test_shorten_sql() -> None:
     assert shorten_sql("select\n   1") == "select 1"
     long = shorten_sql("x" * 50, limit=10)
     assert long.startswith("x" * 10) and "40 more characters" in long
+
+
+def test_shorten_sql_masks_credentials_before_truncation_and_whitespace_changes() -> None:
+    expected = "select 'password=** ... [1 more characters]"
+    assert shorten_sql("select 'password=secret'", limit=19) == expected
+    with credential_scope([], password="synth   value"):
+        assert shorten_sql("select 'synth   value'", limit=14) == "select '***'"
 
 
 def test_library_is_silent_by_default(capsys: pytest.CaptureFixture[str]) -> None:
@@ -76,3 +84,21 @@ def test_log_records_hide_passwords_in_tracebacks() -> None:
     out = stream.getvalue()
     assert "s3cr3t" not in out and "bob:***@db" in out
     assert "\x1b" not in out
+
+
+def test_log_records_mask_known_credentials_in_chained_exceptions() -> None:
+    stream = io.StringIO()
+    configure_logging(2, stream=stream)
+    with credential_scope([], password="synth-credential"):
+        try:
+            try:
+                raise ValueError("driver said synth-credential")
+            except ValueError as exc:
+                raise RuntimeError("setup failed for synth-credential") from exc
+        except RuntimeError:
+            get_logger("cli").debug("context %s", "synth-credential", exc_info=True)
+    out = stream.getvalue()
+    assert "synth-credential" not in out
+    assert "context ***" in out
+    assert "ValueError: driver said ***" in out
+    assert "RuntimeError: setup failed for ***" in out

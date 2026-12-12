@@ -139,10 +139,20 @@ an incomplete comparison and suggests a larger budget when nothing fits.
 - `--where` and `--target-where` are trusted SQL expressions, not a sandbox.
   The filter check prevents several forms of statement escape but cannot stop
   a subquery from reading other tables. Use least-privilege database roles.
-- Avoid passwords in command arguments or URIs. For PostgreSQL use a libpq
-  password file (`.pgpass` or `PGPASSFILE`) or a service configuration.
-  Recognized password patterns are masked in CLI logs and errors, but this
-  is not general secret or data redaction.
+- Keep passwords out of command arguments. For PostgreSQL, use the libpq
+  password file (`~/.pgpass` on Unix, with mode `0600`) or point `PGPASSFILE`
+  to another password file. Named connections can use
+  `postgresql:///?service=source` and `postgresql:///?service=target`.
+  Define those names in `~/.pg_service.conf` or a file selected by
+  `PGSERVICEFILE`, and let libpq obtain the password from the password file.
+  `PGPASSWORD` is supported by libpq, but process environments may be visible
+  to other processes.
+- CLI output masks recognized URI and DSN passwords (including
+  `sslpassword`) and credentials known to the current invocation. This
+  covers argument errors, SQL logs, tracebacks, and text and JSON reports.
+  Credentials obtained by libpq can be masked when the driver makes them
+  available. Process arguments remain visible to the operating system.
+  Table values and unrecognized secrets can still appear in the output.
 - For remote PostgreSQL use `sslmode=verify-full` with a trusted CA and a
   matching hostname. `sslmode=require` requires encryption but does not
   reliably verify server identity. Unencrypted remote connections currently
