@@ -7,21 +7,21 @@ The report goes to stdout; logs (``-v``, ``-vv``) and errors go to stderr.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from collections.abc import Sequence
 from typing import NoReturn
 
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from whydiff import __version__, defaults
 from whydiff.connectors import connect
 from whydiff.engine import diff_tables
 from whydiff.log import configure_logging, get_logger, printable
 from whydiff.normalize import NormalizationRules
-from whydiff.report import Status, render_text
+from whydiff.report import DiffResult, Status, render_text
 from whydiff.security.redact import credential_scope, redact
+from whydiff.security.redact_config import URI
 
 
 def _split(values: Sequence[str] | None) -> list[str]:
@@ -159,31 +159,31 @@ def _verbosity(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    with credential_scope(argv, password=os.environ.get("PGPASSWORD", "")):
-        return _run(_parser().parse_args(argv))
+    password = os.environ.get("PGPASSWORD", "")
+    # Argparse can echo a malformed URI before the connection arguments are known.
+    with credential_scope([arg for arg in argv if URI.search(arg)], password=password):
+        args = _parser().parse_args(argv)
+    with credential_scope([args.source, args.target], password=password):
+        return _run(args)
 
 
-def _report_data(value: object) -> object:
-    # Mask report data before JSON encoding so escaping and the schema survive.
-    if isinstance(value, BaseModel):
-        return {
-            name: item
-            if name in {"status", "row_comparison", "kind", "scope"}
-            else _report_data(item)
-            for name, item in value
+def _mask_sample_values(result: DiffResult) -> DiffResult:
+    samples = []
+    for sample in result.samples:
+        # Mask values before rendering so column names and counts stay usable.
+        fields = {
+            field: {
+                name: redact(value) if value is not None else None for name, value in values.items()
+            }
+            for field, values in (
+                ("key", sample.key),
+                ("source", sample.source),
+                ("target", sample.target),
+            )
+            if values is not None
         }
-    if isinstance(value, dict):
-        fields: dict[str, object] = {}
-        for key, item in value.items():
-            label = redact(key)
-            # Distinct column names can mask to the same label in row samples.
-            while label in fields:
-                label += "*"
-            fields[label] = _report_data(item)
-        return fields
-    if isinstance(value, list):
-        return [_report_data(item) for item in value]
-    return redact(value) if isinstance(value, str) else value
+        samples.append(sample.model_copy(update=fields))
+    return result.model_copy(update={"samples": samples})
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -243,11 +243,8 @@ def _run(args: argparse.Namespace) -> int:
         print(f"whydiff: error: {printable(redact(str(exc)))}", file=sys.stderr)
         log.debug("traceback", exc_info=True)
         return 2
-    print(
-        json.dumps(_report_data(result), ensure_ascii=False, indent=2)
-        if args.json
-        else redact(render_text(result))
-    )
+    report = _mask_sample_values(result)
+    print(report.model_dump_json(indent=2) if args.json else render_text(report))
     return 0 if result.status is Status.IDENTICAL else 1
 
 

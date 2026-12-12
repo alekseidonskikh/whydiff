@@ -147,12 +147,12 @@ an incomplete comparison and suggests a larger budget when nothing fits.
   `PGSERVICEFILE`, and let libpq obtain the password from the password file.
   `PGPASSWORD` is supported by libpq, but process environments may be visible
   to other processes.
-- CLI output masks recognized URI and DSN passwords (including
-  `sslpassword`) and credentials known to the current invocation. This
-  covers argument errors, SQL logs, tracebacks, and text and JSON reports.
-  Credentials obtained by libpq can be masked when the driver makes them
-  available. Process arguments remain visible to the operating system.
-  Table values and unrecognized secrets can still appear in the output.
+- Only the CLI collects credentials for the current invocation, including
+  credentials that libpq exposes through the driver. The CLI masks known
+  credentials and recognized URI and DSN passwords (including
+  `sslpassword`) in errors, logs, traces and row sample values. Text and
+  JSON reports keep counts, names, filters and diagnoses intact. Process
+  arguments remain visible to the operating system.
 - For remote PostgreSQL use `sslmode=verify-full` with a trusted CA and a
   matching hostname. `sslmode=require` requires encryption but does not
   reliably verify server identity. Unencrypted remote connections currently

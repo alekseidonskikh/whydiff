@@ -166,33 +166,109 @@ def test_connection_error_masks_both_uris_credentials(
 
 
 @pytest.mark.parametrize("output_format", ["text", "json"])
+@pytest.mark.parametrize("secret_origin", ["filter", "environment", "uri"])
+def test_report_preserves_counts_names_and_filters(
+    secret_origin: str,
+    output_format: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("PGPASSWORD", raising=False)
+    source_uri = "postgresql://localhost/db"
+    if secret_origin == "environment":
+        monkeypatch.setenv("PGPASSWORD", "postgres")
+    elif secret_origin == "uri":
+        source_uri = "postgresql://user:1@localhost/db"
+    result = _result()
+    result.source = "postgres:orders"
+    result.status = Status.DIFFERENT
+    result.counts = RowCounts(source=1200, target=1198)
+    result.removed = 12
+    result.changed = 101
+    result.where = "password = 1"
+    result.samples.append(RowSample(kind="removed", key={"id": "42", "postgres": "1"}))
+    monkeypatch.setattr(cli, "connect", Mock())
+    monkeypatch.setattr(cli, "diff_tables", Mock(return_value=result))
+    args = ["diff", source_uri, "orders", "duckdb://", "tgt", "-k", "id", "--where", result.where]
+    if output_format == "json":
+        args.append("--json")
+
+    assert main(args) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    expected_sample_value = "***" if secret_origin == "uri" else "1"
+    if output_format == "json":
+        data = json.loads(captured.out)
+        assert data["source"] == "postgres:orders"
+        assert data["counts"] == {"source": 1200, "target": 1198}
+        assert (data["removed"], data["changed"]) == (12, 101)
+        assert data["where"] == "password = 1"
+        assert data["samples"][0]["key"] == {"id": "42", "postgres": expected_sample_value}
+    else:
+        assert "source   postgres:orders" in captured.out
+        assert "rows     1,200 vs 1,198  (-2)" in captured.out
+        assert "removed  12   " in captured.out and "changed  101" in captured.out
+        assert "where    password = 1" in captured.out
+        assert f"postgres={expected_sample_value!r}" in captured.out
+
+
+@pytest.mark.parametrize("flag", ["--where", "--target-where"])
+@pytest.mark.parametrize(
+    "expression", ["password = 1", "password = 1 and label = 'https://example.test/a'"]
+)
+def test_sql_filter_does_not_register_a_credential(
+    flag: str, expression: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("PGPASSWORD", raising=False)
+    monkeypatch.setattr(cli, "connect", Mock())
+    monkeypatch.setattr(
+        cli, "diff_tables", Mock(side_effect=RuntimeError("query failed at row 101"))
+    )
+    args = ["diff", "duckdb://", "src", "duckdb://", "tgt", "-k", "id", flag, expression]
+    assert main(args) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "query failed at row 101" in captured.err
+
+
+@pytest.mark.parametrize("output_format", ["text", "json"])
 def test_report_masks_credentials_without_changing_result(
     output_format: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     secret = "synth-credential'\\value"
     monkeypatch.setenv("PGPASSWORD", secret)
     result = _result()
-    result.where = f"note <> {secret!r}"
-    result.target_where = f"tag = '{secret}'"
-    result.samples.append(RowSample(kind="removed", key={secret: "1", "***": "2"}))
+    result.status = Status.DIFFERENT
+    result.changed = 1
+    example = RowSample(
+        kind="changed",
+        key={"id": f"key-{secret}"},
+        source={"value": f"old {secret}", "nullable": None},
+        target={"value": f"new {secret}", "nullable": None},
+        changed_columns=["value"],
+    )
+    result.samples.append(example)
     monkeypatch.setattr(cli, "connect", Mock())
     monkeypatch.setattr(cli, "diff_tables", Mock(return_value=result))
     args = ["diff", "duckdb://", "src", "duckdb://", "tgt", "-k", "id"]
     if output_format == "json":
         args.append("--json")
 
-    assert main(args) == 0
+    assert main(args) == 1
     captured = capsys.readouterr()
     assert captured.err == ""
     assert "synth-credential" not in captured.out
-    assert result.target_where == f"tag = '{secret}'"
+    assert example.key == {"id": f"key-{secret}"}
+    assert example.source == {"value": f"old {secret}", "nullable": None}
     if output_format == "json":
         data = json.loads(captured.out)
-        assert data["status"] == "identical"
-        assert data["target_where"] == "tag = '***'"
-        assert data["samples"][0]["key"] == {"***": "1", "****": "2"}
+        assert data["status"] == "different"
+        assert data["samples"][0]["key"] == {"id": "key-***"}
+        assert data["samples"][0]["source"] == {"value": "old ***", "nullable": None}
+        assert data["samples"][0]["target"] == {"value": "new ***", "nullable": None}
     else:
-        assert "IDENTICAL" in captured.out and "tag = '***'" in captured.out
+        assert "DIFFERENT" in captured.out
+        assert "id='key-***'  value: 'old ***' -> 'new ***'" in captured.out
 
 
 def test_cli_names_the_flag_of_a_bad_value(capsys: pytest.CaptureFixture[str]) -> None:
