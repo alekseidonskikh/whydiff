@@ -10,12 +10,12 @@ import argparse
 import os
 import sys
 from collections.abc import Sequence
-from typing import NoReturn
+from typing import NoReturn, cast
 
 from pydantic import ValidationError
 
 from whydiff import __version__, defaults
-from whydiff.connectors import connect
+from whydiff.connectors import SUPPORTED_SCHEMES, Connector, connect
 from whydiff.engine import diff_tables
 from whydiff.log import configure_logging, get_logger, printable
 from whydiff.normalize import NormalizationRules
@@ -25,8 +25,9 @@ from whydiff.security.redact import (
     redact,
     redact_report_filter,
     redact_report_value,
+    remember_credentials,
 )
-from whydiff.security.redact_config import URI
+from whydiff.security.redact_config import POSTGRES_SCHEMES, URI
 
 
 def _split(values: Sequence[str] | None) -> list[str]:
@@ -42,6 +43,10 @@ VERBOSITY_ENV = "WHYDIFF_VERBOSITY"
 class _ArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         super().error(printable(redact(message)))
+
+
+class _ConnectionInputError(ValueError):
+    """A CLI connection input error with a message safe to display."""
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -165,8 +170,9 @@ def _verbosity(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     password = os.environ.get("PGPASSWORD", "")
-    # Argparse can echo a malformed URI before the connection arguments are known.
-    with credential_scope([arg for arg in argv if URI.search(arg)], password=password):
+    # Argparse can echo a full URI or an option's value before validation.
+    with credential_scope([], password=password):
+        remember_credentials(*(arg[uri.start() :] for arg in argv if (uri := URI.search(arg))))
         args = _parser().parse_args(argv)
     with credential_scope([args.source, args.target], password=password):
         return _run(args)
@@ -195,6 +201,46 @@ def _mask_report(result: DiffResult) -> DiffResult:
     )
 
 
+def _validate_postgres_uri(dsn: str, side: str) -> None:
+    try:
+        from psycopg.conninfo import conninfo_to_dict
+    except ImportError:
+        raise _ConnectionInputError(
+            "Postgres support needs psycopg. Install 'whydiff[postgres]'."
+        ) from None
+
+    try:
+        # Without keyword overrides, psycopg returns the strings parsed by libpq.
+        options = cast("dict[str, str]", conninfo_to_dict(dsn))
+        # libpq can split an invalid URI into plausible fields without checking
+        # its ports. A fragment of a password can end up in the port field.
+        for port in options.get("port", "").split(","):
+            digits = port.strip().removeprefix("+")
+            if port and not (digits.isascii() and digits.isdecimal() and 0 < int(digits) <= 65535):
+                raise ValueError("invalid PostgreSQL port")
+    except Exception:
+        # The parser error can quote either the entire URI or a fragment of it.
+        raise _ConnectionInputError(
+            f"Could not connect to the {side} PostgreSQL database. Check the connection URI."
+        ) from None
+    remember_credentials(options.get("password", ""), options.get("sslpassword", ""))
+
+
+def _open_connection(
+    uri: str, side: str, *, statement_timeout: float | None, snapshot: bool
+) -> Connector:
+    scheme, separator, rest = uri.partition("://")
+    scheme = scheme.lower()
+    if not separator:
+        raise _ConnectionInputError(f"Expected a connection URI for the {side} database.")
+    if scheme not in SUPPORTED_SCHEMES:
+        supported = ", ".join(f"{name}://" for name in SUPPORTED_SCHEMES)
+        raise _ConnectionInputError(f"Unsupported database scheme. Use one of {supported}.")
+    if scheme in POSTGRES_SCHEMES:
+        _validate_postgres_uri("postgresql://" + rest, side)
+    return connect(uri, statement_timeout=statement_timeout, snapshot=snapshot)
+
+
 def _run(args: argparse.Namespace) -> int:
     configure_logging(_verbosity(args))
     try:
@@ -213,9 +259,13 @@ def _run(args: argparse.Namespace) -> int:
         return 2
     try:
         options = {"statement_timeout": args.statement_timeout, "snapshot": not args.no_snapshot}
-        source = connect(args.source, **options)
+        source = _open_connection(args.source, "source", **options)
         try:
-            target = source if args.target == args.source else connect(args.target, **options)
+            target = (
+                source
+                if args.target == args.source
+                else _open_connection(args.target, "target", **options)
+            )
         except BaseException:
             source.close()
             raise
@@ -247,6 +297,9 @@ def _run(args: argparse.Namespace) -> int:
         # running queries were cancelled and the connections closed on the way out
         print("whydiff: interrupted", file=sys.stderr)
         return 130
+    except _ConnectionInputError as exc:
+        print(f"whydiff: error: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:
         # drivers may echo the connection string, so passwords are hidden
         print(f"whydiff: error: {printable(redact(str(exc)))}", file=sys.stderr)

@@ -141,34 +141,12 @@ def _credentials(text: str) -> Iterator[_Credential]:
                 scanned_until = field.end
 
 
-def _ambiguous_postgres_uri(argument: str, start: int) -> bool:
-    scheme_end = argument.index("://", start)
-    if argument[start:scheme_end].lower() not in POSTGRES_SCHEMES:
-        return False
-    authority, _, path = argument[scheme_end + 3 :].partition("?")[0].partition("/")
-    if authority.startswith("["):
-        return False  # Colons in a bracketed IPv6 address are not port separators.
-    _, _, port = authority.partition(":")
-    port_number = unquote(port).strip().removeprefix("+")
-    # A nonnumeric port with an @ in the path can be an unescaped password.
-    # Keep the whole argument out of errors without masking valid database paths.
-    return (
-        "@" in path
-        and bool(port)
-        and not port_number.isdecimal()
-        and not any(separator in authority for separator in ",@")
-    )
-
-
 def _argument_secrets(argument: str) -> Iterator[tuple[str, str]]:
     for field in _credentials(argument):
         yield field.value, argument[field.start : field.end]
     uri = URI.search(argument)
     if uri is None:
         return
-    if _ambiguous_postgres_uri(argument, uri.start()):
-        raw_uri = argument[uri.start() :]
-        yield raw_uri, raw_uri
     # An argv item has a known end even when an invalid URI contains spaces.
     if uri.end() != len(argument):
         password = _uri_password(argument, uri.start(), len(argument))

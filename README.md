@@ -159,6 +159,13 @@ an incomplete comparison and suggests a larger budget when nothing fits.
   original filters to the database. Counts, names and diagnostic statistics
   keep their original values. Encode a slash in a URI password as `%2F`.
   Process arguments remain visible to the operating system.
+- Argument parsing errors hide URI-shaped inputs in full. Before opening a
+  PostgreSQL or Greenplum connection, the CLI checks that libpq can parse
+  the URI and that each explicit port is a valid decimal TCP port. If this
+  check fails, the error identifies the source or target side and omits the
+  URI, the parser message and its traceback. Connections that pass the check
+  retain driver diagnostics with credentials masked. Percent-encode reserved
+  characters in URI passwords so libpq can identify the credential fields.
 - For remote PostgreSQL use `sslmode=verify-full` with a trusted CA and a
   matching hostname. `sslmode=require` requires encryption but does not
   reliably verify server identity. Unencrypted remote connections currently
