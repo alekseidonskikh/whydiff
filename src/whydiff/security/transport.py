@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-from whydiff.log import get_logger
 from whydiff.security.redact import remember_credentials
-
-log = get_logger("connect")
 
 
 class PostgresConnectionInputError(ValueError):
@@ -30,15 +27,14 @@ def postgres_conninfo(dsn: str, *, allow_insecure_transport: bool) -> str:
                     digits.isascii() and digits.isdecimal() and 0 < int(digits) <= 65535
                 ):
                     raise ValueError("invalid PostgreSQL port")
-    except Exception:
-        # Parser errors can quote the URI or a fragment of it.
-        raise PostgresConnectionInputError("Check the connection URI or DSN.") from None
+    except Exception as exc:
+        # The CLI hides this cause because the parser can quote part of the input.
+        raise PostgresConnectionInputError("Check the connection URI or DSN.") from exc
 
     remember_credentials(str(options.get("password", "")), str(options.get("sslpassword", "")))
     # Keep the existing session name unless the input supplies its own.
     options.setdefault("application_name", "whydiff")
     if allow_insecure_transport:
-        log.warning("PostgreSQL strict transport policy bypassed by explicit opt-in")
         return make_conninfo("", **options)
 
     if options.get("sslmode", "verify-full") != "verify-full":

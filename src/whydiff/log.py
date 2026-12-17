@@ -21,6 +21,7 @@ from typing import TextIO
 
 from whydiff.constants import LOGGER_NAME, SQL_LOG_LIMIT
 from whydiff.security.redact import redact as redact
+from whydiff.security.redact import redact_report_filter
 
 
 def get_logger(name: str | None = None) -> logging.Logger:
@@ -59,7 +60,7 @@ class _SafeFormatter(logging.Formatter):
 
 
 def shorten_sql(sql: str, limit: int = SQL_LOG_LIMIT) -> str:
-    sql = " ".join(redact(sql).split())
+    sql = " ".join((redact_report_filter(redact(sql)) or "").split())
     if len(sql) <= limit:
         return sql
     return f"{sql[:limit]} ... [{len(sql) - limit:,} more characters]"

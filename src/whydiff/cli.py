@@ -261,24 +261,36 @@ def _run(args: argparse.Namespace) -> int:
             flag = "--" + str(err["loc"][0]).replace("_", "-")
             print(f"whydiff: error: {flag}: {redact(err['msg'])}", file=sys.stderr)
         return 2
-    source_insecure = (
-        args.allow_insecure_source and args.source.partition("://")[0].lower() in POSTGRES_SCHEMES
-    )
-    target_insecure = (
-        args.allow_insecure_target and args.target.partition("://")[0].lower() in POSTGRES_SCHEMES
-    )
+    source_scheme = args.source.partition("://")[0].lower()
+    target_scheme = args.target.partition("://")[0].lower()
+    source_insecure = args.allow_insecure_source and source_scheme in POSTGRES_SCHEMES
+    target_insecure = args.allow_insecure_target and target_scheme in POSTGRES_SCHEMES
+    for side, scheme, opt_in in (
+        ("source", source_scheme, args.allow_insecure_source),
+        ("target", target_scheme, args.allow_insecure_target),
+    ):
+        if opt_in and scheme == "duckdb":
+            log.warning("--allow-insecure-%s is ignored for DuckDB", side)
+
+    strict_connection_side = None
     options = {"statement_timeout": args.statement_timeout, "snapshot": not args.no_snapshot}
     try:
         with ExitStack() as stack:
+            if source_scheme in POSTGRES_SCHEMES and not source_insecure:
+                strict_connection_side = "source"
             source = _open_connection(
                 args.source, "source", allow_insecure_transport=source_insecure, **options
             )
+            strict_connection_side = None
             stack.callback(source.close)
             target = source
             if (args.target, target_insecure) != (args.source, source_insecure):
+                if target_scheme in POSTGRES_SCHEMES and not target_insecure:
+                    strict_connection_side = "target"
                 target = _open_connection(
                     args.target, "target", allow_insecure_transport=target_insecure, **options
                 )
+                strict_connection_side = None
                 stack.callback(target.close)
             result = diff_tables(
                 source,
@@ -309,6 +321,12 @@ def _run(args: argparse.Namespace) -> int:
     except Exception as exc:
         # drivers may echo the connection string, so passwords are hidden
         print(f"whydiff: error: {printable(redact(str(exc)))}", file=sys.stderr)
+        if strict_connection_side is not None:
+            print(
+                "whydiff requires verified TLS by default. Use sslrootcert=... or pass "
+                f"--allow-insecure-{strict_connection_side} for a trusted local database.",
+                file=sys.stderr,
+            )
         log.debug("traceback", exc_info=True)
         return 2
     report = _mask_report(result)

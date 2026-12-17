@@ -148,6 +148,57 @@ def test_cli_names_side_and_hides_secrets_for_transport_input_error(
     driver_connect.assert_not_called()
 
 
+@pytest.mark.parametrize("side", ["source", "target"])
+def test_cli_suggests_only_the_failing_strict_connection_flag(
+    side: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    psycopg = pytest.importorskip("psycopg")
+    opened = Mock()
+    error = psycopg.OperationalError("root certificate file does not exist")
+    connect = Mock(side_effect=[error] if side == "source" else [opened, error])
+    monkeypatch.setattr(cli, "connect", connect)
+    uri = "postgresql://localhost/db"
+    other_side = "target" if side == "source" else "source"
+    assert main(["diff", uri, "t", uri, "t", "-k", "id", f"--allow-insecure-{other_side}"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    error_line, hint = captured.err.splitlines()
+    assert "root certificate file does not exist" in error_line
+    assert "whydiff requires verified TLS by default" in hint
+    assert f"--allow-insecure-{side} " in hint and f"--allow-insecure-{other_side}" not in hint
+    assert opened.close.call_count == (side == "target")
+
+
+def test_cli_warns_when_transport_flags_are_used_for_duckdb(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connect = Mock()
+    monkeypatch.setattr(cli, "connect", connect)
+    monkeypatch.setattr(cli, "diff_tables", Mock(return_value=_result()))
+    assert (
+        main(
+            [
+                "diff",
+                "duckdb://",
+                "t",
+                "duckdb://",
+                "t",
+                "-k",
+                "id",
+                "--allow-insecure-source",
+                "--allow-insecure-target",
+            ]
+        )
+        == 0
+    )
+    err = capsys.readouterr().err
+    assert "--allow-insecure-source is ignored for DuckDB" in err
+    assert "--allow-insecure-target is ignored for DuckDB" in err
+    connect.assert_called_once_with(
+        "duckdb://", statement_timeout=None, snapshot=True, allow_insecure_transport=False
+    )
+
+
 @pytest.mark.parametrize("during_connect", [False, True])
 def test_cli_interrupt_closes_connections(
     during_connect: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

@@ -14,7 +14,7 @@ from whydiff.security.redact_config import (
     DSN_FIELD,
     KNOWN,
     MASK,
-    MIN_REPORT_SECRET_LENGTH,
+    MIN_UNLABELLED_SECRET_LENGTH,
     PASSWORD_KEYS,
     POSTGRES_SCHEMES,
     QUERY_FIELD,
@@ -168,7 +168,7 @@ def _remember_credentials(credentials: Iterable[tuple[str, str]]) -> None:
     if known is None:
         return
     values = set(known.values)
-    report_values = set(known.report_values)
+    unlabelled_values = set(known.unlabelled_values)
     for decoded, raw in credentials:
         variants: set[str] = set()
         for value in (decoded, raw):
@@ -184,9 +184,9 @@ def _remember_credentials(credentials: Iterable[tuple[str, str]]) -> None:
                 )
             )
         values.update(variants)
-        if len(decoded) >= MIN_REPORT_SECRET_LENGTH:
-            report_values.update(variants)
-    KNOWN.set(KnownCredentials(frozenset(values), frozenset(report_values)))
+        if len(decoded) >= MIN_UNLABELLED_SECRET_LENGTH:
+            unlabelled_values.update(variants)
+    KNOWN.set(KnownCredentials(frozenset(values), frozenset(unlabelled_values)))
 
 
 def redaction_active() -> bool:
@@ -219,17 +219,15 @@ def credential_scope(
 
 
 def redact(text: str) -> str:
-    """Mask URI and DSN passwords and any credentials known to this invocation."""
+    """Mask explicit passwords and whole, sufficiently long credential tokens."""
     known = KNOWN.get()
-    return _redact(text, known.values if known is not None else ())
+    return _redact(text, known.unlabelled_values if known is not None else ())
 
 
 def redact_report_value(value: str | None) -> str | None:
     """Mask credentials in CLI report values while preserving ordinary data."""
     known = KNOWN.get()
-    if value is None or known is None:
-        return value
-    return _redact(value, known.report_values, whole_tokens=True)
+    return value if value is None or known is None else _redact(value, known.unlabelled_values)
 
 
 def redact_report_filter(value: str | None) -> str | None:
@@ -243,26 +241,18 @@ def redact_report_filter(value: str | None) -> str | None:
         if literal.startswith('"'):
             return literal  # Quoted identifiers can contain single quotes.
         start = 1 if literal.startswith("'") else 2
-        body = _redact(literal[start:-1], known.values, whole_tokens=True, structural=False)
+        body = _redact(literal[start:-1], known.values, structural=False)
         return f"{literal[:start]}{body}'"
 
     return SQL_FILTER_QUOTED.sub(replace_literal, value)
 
 
-def _redact(
-    text: str, values: Iterable[str], *, whole_tokens: bool = False, structural: bool = True
-) -> str:
+def _redact(text: str, values: Iterable[str], *, structural: bool = True) -> str:
     spans = [(field.start, field.end) for field in _credentials(text)] if structural else []
     for value in values:
-        if whole_tokens:
-            spans.extend(
-                match.span() for match in re.finditer(rf"(?<!\w){re.escape(value)}(?!\w)", text)
-            )
-            continue
-        start = text.find(value)
-        while start >= 0:
-            spans.append((start, start + len(value)))
-            start = text.find(value, start + 1)
+        spans.extend(
+            match.span() for match in re.finditer(rf"(?<!\w){re.escape(value)}(?!\w)", text)
+        )
 
     # Merge on the original text so partial matches cannot uncover a suffix.
     merged: list[tuple[int, int]] = []

@@ -148,17 +148,16 @@ an incomplete comparison and suggests a larger budget when nothing fits.
   `PGPASSWORD` is supported by libpq, but process environments may be visible
   to other processes.
 - Only the CLI collects credentials for the current invocation, including
-  credentials that libpq exposes through the driver. It masks known
-  credentials and recognized URI and DSN passwords (including
-  `sslpassword`) in errors, logs and tracebacks. In row samples and values
-  quoted by diagnoses, it masks explicit URI and DSN passwords of any
-  length. Plain credentials are masked at token boundaries if the password
-  has at least eight characters before encoding. Short passwords can still
-  appear as ordinary data. The CLI also masks known credentials at token
-  boundaries in string literals in displayed SQL filters and sends the
-  original filters to the database. Counts, names and diagnostic statistics
-  keep their original values. Encode a slash in a URI password as `%2F`.
-  Process arguments remain visible to the operating system.
+  credentials that libpq exposes through the driver. It masks passwords in
+  recognized URI and DSN fields (including `sslpassword`) of any length.
+  In free-form errors, logs, tracebacks, row samples and diagnoses, it masks
+  known passwords at token boundaries if they have at least eight characters
+  before encoding. Short unlabelled passwords can appear in that text.
+  The CLI also masks known credentials of any length at token boundaries
+  in string literals in displayed SQL and sends the original SQL to the
+  database. Counts, names and diagnostic statistics keep their original
+  values. Encode a slash in a URI password as `%2F`. Process arguments remain
+  visible to the operating system.
 - Argument parsing errors hide URI-shaped inputs in full. Before opening a
   PostgreSQL or Greenplum connection, whydiff validates the connection string
   with libpq and checks each explicit URI port. The CLI identifies the source
@@ -198,7 +197,9 @@ Use the DNS name in the server certificate. If you also set `hostaddr`,
 libpq connects to that address and verifies the name from `host`. Set
 `sslrootcert` to a trusted CA file, set `PGSSLROOTCERT`, or install the CA
 as `~/.postgresql/root.crt`. Client certificate options such as `sslcert`
-and `sslkey` are handled by libpq.
+and `sslkey` are handled by libpq. With libpq 16 or later, use
+`sslrootcert=system` to trust the system CA store, for example when your
+cloud database uses a publicly trusted certificate.
 
 For example, define a service in `~/.pg_service.conf` (or use `PGSERVICEFILE`):
 
@@ -235,8 +236,9 @@ whydiff diff postgresql://whydiff@localhost:5433/whydiff public.orders \
   --allow-insecure-source --allow-insecure-target
 ```
 
-The exception logs a warning and uses the transport settings resolved by
-libpq, including any configured `verify-full`. DuckDB ignores these options.
+The exception uses the transport settings resolved by libpq, including any
+configured `verify-full`, and logs whether TLS is in use after connecting.
+The CLI warns if one of these flags is passed for a DuckDB connection.
 Compared with C1, a PostgreSQL TCP setup that relied on plaintext or a weaker
 TLS mode now needs a trusted CA and matching server name or an explicit
 exception. Strict mode requires libpq 12 or later and TLS support for TCP.

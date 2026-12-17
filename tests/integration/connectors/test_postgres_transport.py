@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 import shutil
@@ -8,9 +9,11 @@ import subprocess
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from urllib.parse import urlencode
 
 import pytest
 
+from whydiff.cli import main
 from whydiff.connectors.base import Connector
 from whydiff.connectors.postgres import PostgresConnector
 
@@ -213,13 +216,42 @@ def test_rejects_unverified_server(
         PostgresConnector(dsn)
 
 
-def test_tcp_without_tls_requires_explicit_opt_in(servers: tuple[Path, int, int, Path]) -> None:
+def test_cli_preserves_ca_path_and_adds_transport_hint(
+    servers: tuple[Path, int, int, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, tls_port, _, _ = servers
+    missing_ca = root / ".postgresql" / "root.crt"
+    monkeypatch.setenv("PGPASSWORD", "postgres")
+    uri = "postgresql://localhost/?" + urlencode(
+        {"port": tls_port, "sslrootcert": str(missing_ca), "sslpassword": PASSWORD}
+    )
+    args = ["diff", uri, "t", uri, "t", "-k", "id", "-vv"]
+
+    assert main(args) == 2
+    err = capsys.readouterr().err
+    assert f'root certificate file "{missing_ca}" does not exist' in err
+    assert err.count("whydiff requires verified TLS by default") == 1
+    assert "--allow-insecure-source for a trusted local database" in err
+    assert "--allow-insecure-target" not in err
+    assert PASSWORD not in err
+
+
+def test_tcp_without_tls_requires_explicit_opt_in(
+    servers: tuple[Path, int, int, Path], caplog: pytest.LogCaptureFixture
+) -> None:
     _, _, plain_port, _ = servers
-    dsn = _dsn(host="localhost", hostaddr="127.0.0.1", port=plain_port)
+    dsn = _dsn(host="localhost", hostaddr="127.0.0.1", port=plain_port, gssencmode="disable")
     with pytest.raises(psycopg.OperationalError, match="server does not support SSL"):
         PostgresConnector(dsn)
-    with closing(PostgresConnector(dsn, allow_insecure_transport=True)) as conn:
+    with (
+        caplog.at_level(logging.WARNING, logger="whydiff.connect"),
+        closing(PostgresConnector(dsn, allow_insecure_transport=True)) as conn,
+    ):
         _assert_transport(conn, tls=False)
+    assert "transport opt-in for 'localhost'" in caplog.text
+    assert "connection is not encrypted" in caplog.text
 
 
 def test_hostaddr_with_socket_host_still_uses_tcp(
