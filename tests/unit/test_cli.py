@@ -27,11 +27,27 @@ def _result() -> DiffResult:
 
 
 @pytest.mark.parametrize("same_uri", [False, True])
+@pytest.mark.parametrize(
+    ("scheme", "flags", "source_insecure", "target_insecure"),
+    [
+        ("postgresql", [], False, False),
+        ("postgres", ["--allow-insecure-source"], True, False),
+        ("greenplum", ["--allow-insecure-target"], False, True),
+        ("postgresql", ["--allow-insecure-source", "--allow-insecure-target"], True, True),
+        ("duckdb", ["--allow-insecure-target"], False, False),
+    ],
+)
 def test_cli_forwards_options_and_reuses_connection(
-    same_uri: bool, monkeypatch: pytest.MonkeyPatch
+    same_uri: bool,
+    scheme: str,
+    flags: list[str],
+    source_insecure: bool,
+    target_insecure: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source_uri = "duckdb:///source.duckdb"
-    target_uri = source_uri if same_uri else "duckdb:///target.duckdb"
+    source_uri = f"{scheme}:///source"
+    target_uri = source_uri if same_uri else f"{scheme}:///target"
+    reuse = same_uri and source_insecure == target_insecure
     source, target = Mock(), Mock()
     connect = Mock(side_effect=[source, target])
     diff = Mock(return_value=_result())
@@ -44,16 +60,31 @@ def test_cli_forwards_options_and_reuses_connection(
         "--trim", "--ignore-case", "--bucket-size", "17", "--leaf-size", "4",
         "--bisection-threshold", "9", "--no-bisect", "--max-rows", "31", "--samples", "2",
         "--statement-timeout", "2.5", "--no-snapshot", "--count-duplicate-keys",
+        *flags,
     ]  # fmt: skip
     assert main(args) == 0
-    expected_calls = [call(source_uri, statement_timeout=2.5, snapshot=False)]
-    if not same_uri:
-        expected_calls.append(call(target_uri, statement_timeout=2.5, snapshot=False))
+    expected_calls = [
+        call(
+            source_uri,
+            statement_timeout=2.5,
+            snapshot=False,
+            allow_insecure_transport=source_insecure,
+        )
+    ]
+    if not reuse:
+        expected_calls.append(
+            call(
+                target_uri,
+                statement_timeout=2.5,
+                snapshot=False,
+                allow_insecure_transport=target_insecure,
+            )
+        )
     assert connect.call_args_list == expected_calls
     diff.assert_called_once_with(
         source,
         "src",
-        source if same_uri else target,
+        source if reuse else target,
         "tgt",
         ["id", "region"],
         columns=["value"],
@@ -76,10 +107,45 @@ def test_cli_forwards_options_and_reuses_connection(
         count_duplicate_keys=True,
     )
     source.close.assert_called_once_with()
-    if same_uri:
+    if reuse:
         target.close.assert_not_called()
     else:
         target.close.assert_called_once_with()
+
+
+def test_cli_closes_source_when_same_uri_target_policy_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = Mock()
+    connect = Mock(side_effect=[source, RuntimeError("target connection failed")])
+    diff = Mock()
+    monkeypatch.setattr(cli, "connect", connect)
+    monkeypatch.setattr(cli, "diff_tables", diff)
+    uri = "postgresql://localhost/db"
+    assert main(["diff", uri, "t", uri, "t", "-k", "id", "--allow-insecure-source"]) == 2
+    assert "target connection failed" in capsys.readouterr().err
+    assert [item.kwargs["allow_insecure_transport"] for item in connect.call_args_list] == [
+        True,
+        False,
+    ]
+    source.close.assert_called_once_with()
+    diff.assert_not_called()
+
+
+def test_cli_names_side_and_hides_secrets_for_transport_input_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    psycopg = pytest.importorskip("psycopg")
+    driver_connect = Mock()
+    monkeypatch.setattr(psycopg, "connect", driver_connect)
+    uri = "greenplum://u:synth-password@localhost/db?sslmode=require&sslpassword=synth-key"
+    assert main(["diff", uri, "t", uri, "t", "-k", "id", "--allow-insecure-target", "-vv"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "source PostgreSQL database" in captured.err
+    assert "requires sslmode=verify-full" in captured.err
+    assert "synth-" not in captured.err and "Traceback" not in captured.err
+    driver_connect.assert_not_called()
 
 
 @pytest.mark.parametrize("during_connect", [False, True])
@@ -172,8 +238,11 @@ def test_argparse_errors_hide_credentials(
 def test_connection_error_keeps_details_for_valid_uri(
     uri: str, expected: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    psycopg = pytest.importorskip("psycopg")
     monkeypatch.delenv("PGPASSWORD", raising=False)
-    monkeypatch.setattr(cli, "connect", Mock(side_effect=RuntimeError(f"cannot connect to {uri}")))
+    monkeypatch.setattr(
+        psycopg, "connect", Mock(side_effect=RuntimeError(f"cannot connect to {uri}"))
+    )
 
     assert main(["diff", uri, "t", "duckdb://", "t", "-k", "id", "-vv"]) == 2
     captured = capsys.readouterr()
@@ -196,11 +265,12 @@ def test_connection_error_keeps_details_for_valid_uri(
 def test_ambiguous_uri_connection_failure_hides_driver_details(
     side: str, uri: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    psycopg = pytest.importorskip("psycopg")
     source = Mock()
     error = RuntimeError(f"driver-secret-fragment in {uri}")
-    connections = [error] if side == "source" else [source, error]
-    connect = Mock(side_effect=connections)
-    monkeypatch.setattr(cli, "connect", connect)
+    driver_connect = Mock(side_effect=error)
+    monkeypatch.setattr(psycopg, "connect", driver_connect)
+    monkeypatch.setattr("whydiff.connectors.duckdb.DuckDBConnector", Mock(return_value=source))
     uris = [uri, "duckdb://"] if side == "source" else ["duckdb://", uri]
 
     assert main(["diff", uris[0], "t", uris[1], "t", "-k", "id", "-vv"]) == 2
@@ -210,7 +280,7 @@ def test_ambiguous_uri_connection_failure_hides_driver_details(
     assert "connection URI" in captured.err
     assert "synthetic" not in captured.err and "driver-secret-fragment" not in captured.err
     assert "Traceback" not in captured.err
-    assert connect.call_count == (side == "target")
+    driver_connect.assert_not_called()
     assert source.close.call_count == (side == "target")
 
 

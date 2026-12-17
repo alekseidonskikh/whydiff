@@ -17,7 +17,7 @@ needs_pg = pytest.mark.skipif(not PG_URI, reason="set WHYDIFF_TEST_PG_URI")
 @pytest.mark.skipif(not PG_URI, reason="set WHYDIFF_TEST_PG_URI to run Postgres connector tests")
 def test_postgres_connector_round_trip() -> None:
     assert PG_URI
-    conn = connect(PG_URI)
+    conn = connect(PG_URI, allow_insecure_transport=True)
     try:
         assert [tuple(r) for r in conn.execute("select 1, 'жук'")] == [(1, "жук")]
         columns = get_columns(conn, TableRef("pg_catalog", "pg_am"))
@@ -32,7 +32,7 @@ def test_postgres_connector_round_trip() -> None:
 def test_postgres_connector_is_read_only() -> None:
     assert PG_URI
     table = unique_name("must_not_exist")
-    conn = connect(PG_URI)
+    conn = connect(PG_URI, allow_insecure_transport=True)
     try:
         with pytest.raises(Exception, match="read-only transaction"):
             conn.execute(f"create table {table} (x int)")
@@ -53,7 +53,7 @@ def test_postgres_connector_is_read_only() -> None:
 @pytest.mark.parametrize("snapshot", [True, False], ids=["snapshot", "no-snapshot"])
 def test_a_filter_cannot_make_later_queries_writable(snapshot: bool) -> None:
     assert PG_URI
-    conn = connect(PG_URI, snapshot=snapshot)
+    conn = connect(PG_URI, snapshot=snapshot, allow_insecure_transport=True)
     try:
         # set_config() is an expression, so it fits in a --where filter
         conn.execute("select set_config('default_transaction_read_only', 'off', false)")
@@ -77,7 +77,7 @@ def _with_options(uri: str, options: str) -> str:
 def test_session_settings_override_the_users() -> None:
     assert PG_URI
     uri = _with_options(PG_URI, "-c TimeZone=Europe/Moscow -c IntervalStyle=iso_8601")
-    conn = connect(uri)
+    conn = connect(uri, allow_insecure_transport=True)
     try:
         assert conn.execute("show TimeZone")[0][0] == "UTC"
         assert conn.execute("show IntervalStyle")[0][0] == "postgres"
@@ -91,7 +91,10 @@ def test_session_settings_override_the_users() -> None:
 def test_backslash_cannot_end_a_string_literal() -> None:
     assert PG_URI
     # with standard_conforming_strings off, \\' would end the literal early
-    conn = connect(_with_options(PG_URI, "-c standard_conforming_strings=off"))
+    conn = connect(
+        _with_options(PG_URI, "-c standard_conforming_strings=off"),
+        allow_insecure_transport=True,
+    )
     try:
         assert conn.execute("show standard_conforming_strings")[0][0] == "on"
         with pytest.raises(LookupError, match="not found"):
@@ -109,8 +112,8 @@ def test_one_snapshot_for_the_whole_diff() -> None:
     writer.execute(f"create table {table} (x int)")
     writer.execute(f"insert into {table} values (1)")
     # the snapshot is taken while connecting, so the data must exist by then
-    reader = connect(PG_URI)
-    live = connect(PG_URI, snapshot=False)
+    reader = connect(PG_URI, allow_insecure_transport=True)
+    live = connect(PG_URI, snapshot=False, allow_insecure_transport=True)
     try:
         assert reader.execute(f"select count(*) from {table}")[0][0] == 1
         writer.execute(f"insert into {table} values (2)")
@@ -129,7 +132,7 @@ def test_one_snapshot_for_the_whole_diff() -> None:
 @needs_pg
 def test_statement_timeout() -> None:
     assert PG_URI
-    conn = connect(PG_URI, statement_timeout=0.05)
+    conn = connect(PG_URI, statement_timeout=0.05, allow_insecure_transport=True)
     try:
         with pytest.raises(Exception, match="statement timeout"):
             conn.execute("select pg_sleep(2)")

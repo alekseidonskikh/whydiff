@@ -10,7 +10,8 @@ import argparse
 import os
 import sys
 from collections.abc import Sequence
-from typing import NoReturn, cast
+from contextlib import ExitStack
+from typing import NoReturn
 
 from pydantic import ValidationError
 
@@ -28,6 +29,7 @@ from whydiff.security.redact import (
     remember_credentials,
 )
 from whydiff.security.redact_config import POSTGRES_SCHEMES, URI
+from whydiff.security.transport import PostgresConnectionInputError, PostgresDriverUnavailableError
 
 
 def _split(values: Sequence[str] | None) -> list[str]:
@@ -148,6 +150,16 @@ def _parser() -> argparse.ArgumentParser:
         help="do not hold one REPEATABLE READ transaction for the whole diff (Postgres)",
     )
     d.add_argument(
+        "--allow-insecure-source",
+        action="store_true",
+        help="use libpq transport settings for the PostgreSQL or Greenplum source",
+    )
+    d.add_argument(
+        "--allow-insecure-target",
+        action="store_true",
+        help="use libpq transport settings for the PostgreSQL or Greenplum target",
+    )
+    d.add_argument(
         "--count-duplicate-keys",
         action="store_true",
         help="count extra rows per native key over each filtered table (extra scan)",
@@ -201,44 +213,36 @@ def _mask_report(result: DiffResult) -> DiffResult:
     )
 
 
-def _validate_postgres_uri(dsn: str, side: str) -> None:
-    try:
-        from psycopg.conninfo import conninfo_to_dict
-    except ImportError:
-        raise _ConnectionInputError(
-            "Postgres support needs psycopg. Install 'whydiff[postgres]'."
-        ) from None
-
-    try:
-        # Without keyword overrides, psycopg returns the strings parsed by libpq.
-        options = cast("dict[str, str]", conninfo_to_dict(dsn))
-        # libpq can split an invalid URI into plausible fields without checking
-        # its ports. A fragment of a password can end up in the port field.
-        for port in options.get("port", "").split(","):
-            digits = port.strip().removeprefix("+")
-            if port and not (digits.isascii() and digits.isdecimal() and 0 < int(digits) <= 65535):
-                raise ValueError("invalid PostgreSQL port")
-    except Exception:
-        # The parser error can quote either the entire URI or a fragment of it.
-        raise _ConnectionInputError(
-            f"Could not connect to the {side} PostgreSQL database. Check the connection URI."
-        ) from None
-    remember_credentials(options.get("password", ""), options.get("sslpassword", ""))
-
-
 def _open_connection(
-    uri: str, side: str, *, statement_timeout: float | None, snapshot: bool
+    uri: str,
+    side: str,
+    *,
+    statement_timeout: float | None,
+    snapshot: bool,
+    allow_insecure_transport: bool,
 ) -> Connector:
-    scheme, separator, rest = uri.partition("://")
+    scheme, separator, _ = uri.partition("://")
     scheme = scheme.lower()
     if not separator:
         raise _ConnectionInputError(f"Expected a connection URI for the {side} database.")
     if scheme not in SUPPORTED_SCHEMES:
         supported = ", ".join(f"{name}://" for name in SUPPORTED_SCHEMES)
         raise _ConnectionInputError(f"Unsupported database scheme. Use one of {supported}.")
-    if scheme in POSTGRES_SCHEMES:
-        _validate_postgres_uri("postgresql://" + rest, side)
-    return connect(uri, statement_timeout=statement_timeout, snapshot=snapshot)
+    try:
+        return connect(
+            uri,
+            statement_timeout=statement_timeout,
+            snapshot=snapshot,
+            allow_insecure_transport=allow_insecure_transport,
+        )
+    except PostgresConnectionInputError as exc:
+        raise _ConnectionInputError(
+            f"Could not connect to the {side} PostgreSQL database. {exc}"
+        ) from None
+    except PostgresDriverUnavailableError:
+        raise _ConnectionInputError(
+            "Postgres support needs psycopg. Install 'whydiff[postgres]'."
+        ) from None
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -257,19 +261,25 @@ def _run(args: argparse.Namespace) -> int:
             flag = "--" + str(err["loc"][0]).replace("_", "-")
             print(f"whydiff: error: {flag}: {redact(err['msg'])}", file=sys.stderr)
         return 2
+    source_insecure = (
+        args.allow_insecure_source and args.source.partition("://")[0].lower() in POSTGRES_SCHEMES
+    )
+    target_insecure = (
+        args.allow_insecure_target and args.target.partition("://")[0].lower() in POSTGRES_SCHEMES
+    )
+    options = {"statement_timeout": args.statement_timeout, "snapshot": not args.no_snapshot}
     try:
-        options = {"statement_timeout": args.statement_timeout, "snapshot": not args.no_snapshot}
-        source = _open_connection(args.source, "source", **options)
-        try:
-            target = (
-                source
-                if args.target == args.source
-                else _open_connection(args.target, "target", **options)
+        with ExitStack() as stack:
+            source = _open_connection(
+                args.source, "source", allow_insecure_transport=source_insecure, **options
             )
-        except BaseException:
-            source.close()
-            raise
-        try:
+            stack.callback(source.close)
+            target = source
+            if (args.target, target_insecure) != (args.source, source_insecure):
+                target = _open_connection(
+                    args.target, "target", allow_insecure_transport=target_insecure, **options
+                )
+                stack.callback(target.close)
             result = diff_tables(
                 source,
                 args.source_table,
@@ -289,10 +299,6 @@ def _run(args: argparse.Namespace) -> int:
                 sample_limit=args.samples,
                 count_duplicate_keys=args.count_duplicate_keys,
             )
-        finally:
-            source.close()
-            if target is not source:
-                target.close()
     except KeyboardInterrupt:
         # running queries were cancelled and the connections closed on the way out
         print("whydiff: interrupted", file=sys.stderr)

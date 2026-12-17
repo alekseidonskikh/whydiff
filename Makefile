@@ -37,7 +37,7 @@ test: ## run all tests, including Postgres (needs `make up`)
 	uv run pytest
 
 test-fast: ## run tests without Postgres
-	WHYDIFF_TEST_PG_URI= uv run pytest
+	WHYDIFF_TEST_PG_URI= uv run pytest -m "not postgres"
 
 lint: ## ruff, formatting check and mypy, as in CI
 	uv run ruff check src tests examples
@@ -49,7 +49,8 @@ fmt: ## format code and fix lint issues
 	uv run ruff check --fix src tests examples
 
 demo: ## diff the demo tables; pass flags with ARGS, e.g. make demo ARGS=-v
-	-uv run whydiff diff $(WHYDIFF_PG_URI) public.orders $(WHYDIFF_PG_URI) public.orders_v2 --key id $(ARGS)
+	-uv run whydiff diff "$(WHYDIFF_PG_URI)" public.orders "$(WHYDIFF_PG_URI)" public.orders_v2 \
+		--key id --allow-insecure-source --allow-insecure-target $(ARGS)
 
 demo-api: ## the same diff from Python (examples/demo.py), with logging
-	-uv run python examples/demo.py $(ARGS)
+	-uv run python examples/demo.py --allow-insecure-transport $(ARGS)

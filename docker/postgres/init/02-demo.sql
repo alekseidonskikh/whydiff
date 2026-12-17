@@ -1,6 +1,6 @@
 -- Demo data: orders and a copy with known differences.
 --
---   whydiff diff $WHYDIFF_PG_URI public.orders $WHYDIFF_PG_URI public.orders_v2 --key id
+--   make demo
 --
 -- Expected: 2 removed, 1 added, 101 changed
 -- (created_at shifted by +3 hours in 100 rows, amount off by 0.01 in 1 row).

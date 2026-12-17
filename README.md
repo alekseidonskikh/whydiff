@@ -104,7 +104,7 @@ print(result.model_dump_json(indent=2))
 ```
 
 Connections passed to `diff_tables()` remain the caller's responsibility.
-The CLI reuses one connection when the two URIs are identical; separate
+The CLI reuses one connection when the URIs and transport policies match. Separate
 connections can execute queries in parallel. To read a JSON result in Python,
 use `DiffResult.model_validate_json(text)` (import `DiffResult` from `whydiff`).
 
@@ -160,16 +160,12 @@ an incomplete comparison and suggests a larger budget when nothing fits.
   keep their original values. Encode a slash in a URI password as `%2F`.
   Process arguments remain visible to the operating system.
 - Argument parsing errors hide URI-shaped inputs in full. Before opening a
-  PostgreSQL or Greenplum connection, the CLI checks that libpq can parse
-  the URI and that each explicit port is a valid decimal TCP port. If this
-  check fails, the error identifies the source or target side and omits the
-  URI, the parser message and its traceback. Connections that pass the check
-  retain driver diagnostics with credentials masked. Percent-encode reserved
-  characters in URI passwords so libpq can identify the credential fields.
-- For remote PostgreSQL use `sslmode=verify-full` with a trusted CA and a
-  matching hostname. `sslmode=require` requires encryption but does not
-  reliably verify server identity. Unencrypted remote connections currently
-  trigger a warning, not a refusal.
+  PostgreSQL or Greenplum connection, whydiff validates the connection string
+  with libpq and checks each explicit URI port. The CLI identifies the source
+  or target for input errors and omits the URI, parser message and traceback.
+  Driver diagnostics for connection failures keep known credentials masked.
+  Percent-encode reserved characters in URI passwords so libpq can identify
+  the credential fields.
 - By default each PostgreSQL connection uses a read-only REPEATABLE READ
   transaction until it is closed. Separate connections do not share one
   snapshot. Long transactions can hold back vacuum; prefer a replica or use
@@ -184,6 +180,69 @@ an incomplete comparison and suggests a larger budget when nothing fits.
   `--samples 0` removes examples only; it is not a redaction mode. Keep reports
   and logs private when comparing sensitive data. Python applications configure
   their own logging and do not automatically get the CLI's safe formatter.
+
+### PostgreSQL and Greenplum transport
+
+By default, whydiff sets `sslmode=verify-full` and `gssencmode=disable` before
+connecting. This applies to every TCP address, including loopback and every
+host in a list. A TLS failure never causes a retry with a weaker policy.
+Disabling GSSAPI transport encryption still allows GSSAPI authentication.
+
+| libpq mode | TLS | Certificate chain | Hostname |
+|---|---|---|---|
+| `verify-full` | Required | Verified | Verified |
+| `verify-ca` | Required | Verified | Unchecked |
+| `require` | Required | Verified if a root CA file is present | Unchecked |
+
+Use the DNS name in the server certificate. If you also set `hostaddr`,
+libpq connects to that address and verifies the name from `host`. Set
+`sslrootcert` to a trusted CA file, set `PGSSLROOTCERT`, or install the CA
+as `~/.postgresql/root.crt`. Client certificate options such as `sslcert`
+and `sslkey` are handled by libpq.
+
+For example, define a service in `~/.pg_service.conf` (or use `PGSERVICEFILE`):
+
+```ini
+[warehouse]
+host=db.example.com
+dbname=warehouse
+user=reader
+sslrootcert=/path/to/warehouse-ca.pem
+```
+
+```bash
+whydiff diff 'postgresql:///?service=warehouse' public.orders \
+  duckdb:///absolute/path/dev.duckdb main.orders --key id
+```
+
+The strict transport settings take precedence over service and environment
+defaults. whydiff rejects a conflicting transport setting explicitly present
+in a URI or DSN, including when that input selects a Unix-domain socket.
+This input rule is conservative. On an actual Unix-domain socket, libpq
+ignores the TLS and GSSAPI encryption modes, so the connection has no TLS
+guarantee.
+
+For the local Docker demo, opt in on each PostgreSQL side that needs the
+exception. Use `--allow-insecure-source` for the source and
+`--allow-insecure-target` for the target. In Python, pass
+`allow_insecure_transport=True` to `connect()` or `PostgresConnector`.
+For the command below, set a password file entry for the demo user `whydiff`.
+`make demo` uses the credentials from the local demo configuration.
+
+```bash
+whydiff diff postgresql://whydiff@localhost:5433/whydiff public.orders \
+  postgresql://whydiff@localhost:5433/whydiff public.orders_v2 --key id \
+  --allow-insecure-source --allow-insecure-target
+```
+
+The exception logs a warning and uses the transport settings resolved by
+libpq, including any configured `verify-full`. DuckDB ignores these options.
+Compared with C1, a PostgreSQL TCP setup that relied on plaintext or a weaker
+TLS mode now needs a trusted CA and matching server name or an explicit
+exception. Strict mode requires libpq 12 or later and TLS support for TCP.
+Greenplum uses the same policy with the client libpq loaded by psycopg.
+Check TLS support and certificate configuration on the Greenplum server.
+Greenplum is outside the current integration matrix.
 
 ## Repeated keys
 
@@ -289,7 +348,7 @@ PostgreSQL runs in Docker; DuckDB runs in the Python process.
 make setup      # .venv with dev dependencies, .env from .env.example
 make up         # Postgres 16 on localhost:5433, with demo data
 make test       # all tests, including Postgres
-make test-fast  # without the configured Postgres URI
+make test-fast  # without PostgreSQL tests
 make demo       # diff the demo tables orders and orders_v2
 make demo-api   # same diff through the Python API
 make lint       # Ruff lint and format checks, mypy
@@ -320,10 +379,17 @@ and DuckDB. Cross-database cases carry both database markers.
 
 Without make: `uv sync --locked --group dev`, `docker compose up -d --wait`,
 then `uv run pytest` with `WHYDIFF_TEST_PG_URI` set as in `.env.example`.
-Missing database backends cause local integration tests to skip, with reasons
-shown. CI uses Python 3.11 and 3.14, PostgreSQL 16 and DuckDB, and sets
-`WHYDIFF_REQUIRE_BACKENDS=1` to fail when required drivers or the PostgreSQL
-URI are missing. Use the same setting for a full local acceptance run.
+The transport tests also start two temporary loopback PostgreSQL instances
+with synthetic credentials and generate a test CA with OpenSSL. Install
+`openssl` and PostgreSQL server binaries (`postgres`, `initdb`, `pg_ctl`).
+Set `WHYDIFF_TEST_PG_BIN` to their directory if `pg_config --bindir` does not
+select it. Run the tests as an unprivileged user.
+
+Missing backends or TLS test tools cause local integration tests to skip,
+with reasons shown. CI uses Python 3.11 and 3.14, PostgreSQL 16 and DuckDB,
+and sets `WHYDIFF_REQUIRE_BACKENDS=1` to make missing drivers, the ordinary
+PostgreSQL URI or TLS tools fail the run. Use the same setting for a full
+local acceptance run.
 `make reset` wipes the database volume and re-runs the init scripts.
 
 ## License

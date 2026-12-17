@@ -2,9 +2,9 @@
 
 Needs the Docker database (`make up`). Run it with:
 
-    uv run python examples/demo.py              # report on stdout, progress on stderr
-    uv run python examples/demo.py --debug      # also every SQL query
-    uv run python examples/demo.py 2> demo.log  # logs into a file, report on screen
+    make demo-api                         # report on stdout, progress on stderr
+    make demo-api ARGS=--debug            # also every SQL query
+    make demo-api 2> demo.log             # logs into a file, report on screen
 
 It writes the full result to demo-result.json next to where you run it.
 """
@@ -42,6 +42,11 @@ def main() -> int:
     )
     parser.add_argument("--debug", action="store_true", help="log every SQL query")
     parser.add_argument("--uri", default=os.environ.get("WHYDIFF_PG_URI", DEMO_URI))
+    parser.add_argument(
+        "--allow-insecure-transport",
+        action="store_true",
+        help="use libpq transport settings for the local demo database",
+    )
     args = parser.parse_args()
 
     # An application decides how logs look and where they go; whydiff itself
@@ -53,7 +58,7 @@ def main() -> int:
         stream=sys.stderr,
     )
 
-    conn = connect(args.uri)
+    conn = connect(args.uri, allow_insecure_transport=args.allow_insecure_transport)
     try:
         result = run(conn, conn)
     finally:
