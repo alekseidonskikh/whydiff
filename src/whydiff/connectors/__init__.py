@@ -15,12 +15,16 @@ SUPPORTED_SCHEMES = ("postgresql", "postgres", "greenplum", "duckdb")
 
 
 def connect(
-    uri: str, *, statement_timeout: float | None = None, snapshot: bool = True
+    uri: str,
+    *,
+    statement_timeout: float | None = None,
+    snapshot: bool = True,
+    allow_insecure_transport: bool = False,
 ) -> Connector:
     """Open a read-only connection.
 
-    ``statement_timeout`` (seconds) and ``snapshot`` apply to Postgres and
-    Greenplum; see :class:`~whydiff.connectors.postgres.PostgresConnector`.
+    ``statement_timeout`` (seconds), ``snapshot`` and ``allow_insecure_transport``
+    apply to Postgres and Greenplum.
     """
     scheme, sep, rest = uri.partition("://")
     if not sep:
@@ -33,7 +37,10 @@ def connect(
         from whydiff.connectors.postgres import PostgresConnector
 
         conn = PostgresConnector(
-            "postgresql://" + rest, statement_timeout=statement_timeout, snapshot=snapshot
+            "postgresql://" + rest,
+            statement_timeout=statement_timeout,
+            snapshot=snapshot,
+            allow_insecure_transport=allow_insecure_transport,
         )
     elif scheme == "duckdb":
         from whydiff.connectors.duckdb import DuckDBConnector

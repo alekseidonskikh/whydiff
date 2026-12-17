@@ -46,7 +46,10 @@ def _uri(params: dict[str, str]) -> str:
 
 def _diff_args(source: str, target: str) -> list[str]:
     table = "pg_catalog.pg_am"
-    return ["diff", source, table, target, table, "-k", "oid", "-vv", "--json"]
+    return [
+        "diff", source, table, target, table, "-k", "oid", "-vv", "--json",
+        "--allow-insecure-source", "--allow-insecure-target",
+    ]  # fmt: skip
 
 
 def _passfile(path: Path, params: dict[str, str], password: str) -> None:

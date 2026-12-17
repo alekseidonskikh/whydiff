@@ -6,13 +6,12 @@ from typing import TYPE_CHECKING, Any
 from whydiff.dialects.postgres import ICU_LOWER, PostgresDialect
 from whydiff.log import get_logger
 from whydiff.security.redact import redaction_active, remember_credentials
+from whydiff.security.transport import PostgresDriverUnavailableError, postgres_conninfo
 
 if TYPE_CHECKING:
     from psycopg.pq.abc import PGconn
 
 log = get_logger("connect")
-
-APPLICATION_NAME = "whydiff"
 
 
 def _remember_libpq_credentials(pgconn: PGconn | None) -> None:
@@ -59,22 +58,28 @@ class PostgresConnector:
     back vacuum for the duration of the diff, which is what ``snapshot=False``
     is for. Without the snapshot each query runs in its own READ ONLY
     transaction, committed right after it.
+
+    TCP connections require verified TLS by default. Set
+    ``allow_insecure_transport=True`` to use the transport options resolved
+    by libpq.
     """
 
     def __init__(
-        self, dsn: str, *, statement_timeout: float | None = None, snapshot: bool = True
+        self,
+        dsn: str,
+        *,
+        statement_timeout: float | None = None,
+        snapshot: bool = True,
+        allow_insecure_transport: bool = False,
     ) -> None:
         try:
             import psycopg
-            from psycopg.conninfo import conninfo_to_dict, make_conninfo
         except ImportError as exc:  # pragma: no cover - depends on environment
-            raise ImportError(
+            raise PostgresDriverUnavailableError(
                 "Postgres support needs psycopg: pip install 'whydiff[postgres]'"
             ) from exc
         self.dialect = PostgresDialect()
-        # name the session so a DBA can tell these queries apart, unless the DSN does
-        if "application_name" not in conninfo_to_dict(dsn):
-            dsn = make_conninfo(dsn, application_name=APPLICATION_NAME)
+        dsn = postgres_conninfo(dsn, allow_insecure_transport=allow_insecure_transport)
         # Never autocommit: READ ONLY is then a property of every transaction,
         # which a filter cannot undo. A session default could be, since
         # set_config() is an expression; a later query would then be writable.
@@ -127,16 +132,6 @@ class PostgresConnector:
             )
         if statement_timeout is not None:
             self._run(f"set statement_timeout = {max(1, round(statement_timeout * 1000))}")
-
-        # libpq's default sslmode=prefer falls back to plain text without a word
-        host = self._conn.info.host
-        local = host.startswith("/") or host in ("localhost", "127.0.0.1", "::1")
-        if not local and not self._conn.pgconn.ssl_in_use:
-            log.warning(
-                "connection to %s is not encrypted, so the password and the rows go over the "
-                "network as plain text; add sslmode=require to the URI to insist on TLS",
-                host,
-            )
 
         encoding = str(self._run("show server_encoding")[0][0])
         if encoding.upper() == "SQL_ASCII":

@@ -16,7 +16,8 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # This runner includes PostgreSQL 16 and OpenSSL for the TLS tests.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -32,6 +33,7 @@ jobs:
     env:
       WHYDIFF_REQUIRE_BACKENDS: "1"
       WHYDIFF_TEST_PG_URI: postgresql://postgres:postgres@localhost:5432/postgres
+      WHYDIFF_TEST_PG_BIN: /usr/lib/postgresql/16/bin
     steps:
       # actions are pinned to commits, since a tag can be moved; Dependabot updates them
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,6 +44,12 @@ jobs:
           python-version: ${{ matrix.python }}
       # --locked fails if uv.lock is out of date instead of quietly resolving again
       - run: uv sync --locked --group dev
+      - name: Check PostgreSQL TLS test tools
+        run: |
+          "$WHYDIFF_TEST_PG_BIN/postgres" --version
+          "$WHYDIFF_TEST_PG_BIN/initdb" --version
+          "$WHYDIFF_TEST_PG_BIN/pg_ctl" --version
+          openssl version
       - run: uv run ruff check src tests examples
       - run: uv run ruff format --check src tests examples
       - run: uv run mypy
