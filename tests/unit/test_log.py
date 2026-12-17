@@ -39,6 +39,8 @@ def test_shorten_sql_masks_credentials_before_truncation_and_whitespace_changes(
     assert shorten_sql("select 'password=secret'", limit=19) == expected
     with credential_scope([], password="synth   value"):
         assert shorten_sql("select 'synth   value'", limit=14) == "select '***'"
+    with credential_scope([], password="short"):
+        assert shorten_sql("select 'short', short") == "select '***', short"
 
 
 def test_library_is_silent_by_default(capsys: pytest.CaptureFixture[str]) -> None:

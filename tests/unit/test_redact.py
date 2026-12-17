@@ -132,14 +132,22 @@ def test_known_credentials_are_discarded_after_errors_and_nested_runs() -> None:
 
 def test_known_credentials_mask_overlapping_values() -> None:
     with credential_scope([]):
-        remember_credentials("abc", "bcdef")
-        assert redact("abcdef") == "***"
+        remember_credentials("first-secret common", "common second-secret")
+        assert redact("first-secret common second-secret") == "***"
 
 
 def test_report_password_length_uses_the_decoded_value() -> None:
     with credential_scope(["postgresql://u:%25%25%25@h/db"]):
-        assert redact("echo %25%25%25") == "echo ***"
+        assert redact("echo %25%25%25") == "echo %25%25%25"
+        assert redact("postgresql://u:%25%25%25@h/db") == "postgresql://u:***@h/db"
         assert redact_report_value("echo %25%25%25") == "echo %25%25%25"
+
+
+def test_known_credentials_preserve_unrelated_paths_and_words() -> None:
+    with credential_scope([], password="postgres"):
+        assert redact("postgres could not open /root/.postgresql/root.crt") == (
+            "*** could not open /root/.postgresql/root.crt"
+        )
 
 
 @pytest.mark.parametrize(

@@ -123,6 +123,8 @@ def test_opt_in_preserves_libpq_transport_options(
         sslmode=mode,
         gssencmode="prefer",
     )
+    driver_connect.return_value.pgconn.ssl_in_use = True
+    driver_connect.return_value.info.host = "db.example.test"
     with caplog.at_level(logging.WARNING, logger="whydiff.connect"):
         PostgresConnector(dsn, allow_insecure_transport=True).close()
     assert conninfo_to_dict(driver_connect.call_args.args[0]) == {
@@ -130,8 +132,30 @@ def test_opt_in_preserves_libpq_transport_options(
         "application_name": "whydiff",
     }
     warnings = [record.getMessage() for record in caplog.records]
-    assert len(warnings) == 1 and "explicit opt-in" in warnings[0]
+    assert len(warnings) == 1 and "transport opt-in" in warnings[0]
+    assert "TLS is in use" in warnings[0] and "db.example.test" in warnings[0]
     assert "synth-" not in warnings[0] and "not encrypted" not in warnings[0]
+
+
+def test_opt_in_does_not_confuse_gssapi_encryption_with_plaintext(
+    driver_connect: Mock, caplog: pytest.LogCaptureFixture
+) -> None:
+    connection = driver_connect.return_value
+    connection.pgconn.ssl_in_use = False
+    connection.pgconn.info = [Mock(keyword=b"gssencmode", val=b"prefer")]
+    connection.info.host = "db.example.test"
+    with caplog.at_level(logging.WARNING, logger="whydiff.connect"):
+        PostgresConnector("host=db.example.test", allow_insecure_transport=True).close()
+    assert "TLS is not in use and the connection may be unencrypted" in caplog.text
+    assert "is not encrypted" not in caplog.text
+
+
+def test_python_connection_input_error_preserves_parser_cause(driver_connect: Mock) -> None:
+    with pytest.raises(ValueError, match="Check the connection URI or DSN") as exc:
+        PostgresConnector("host=localhost password='unterminated")
+    assert isinstance(exc.value.__cause__, psycopg.ProgrammingError)
+    assert "unterminated quoted string" in str(exc.value.__cause__)
+    driver_connect.assert_not_called()
 
 
 @pytest.mark.parametrize("insecure", [False, True])
