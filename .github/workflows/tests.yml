@@ -16,7 +16,8 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # This runner includes PostgreSQL 16 and OpenSSL for the TLS tests.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -43,10 +44,12 @@ jobs:
           python-version: ${{ matrix.python }}
       # --locked fails if uv.lock is out of date instead of quietly resolving again
       - run: uv sync --locked --group dev
-      - name: Install local PostgreSQL TLS test tools
+      - name: Check PostgreSQL TLS test tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends postgresql-16 openssl
+          "$WHYDIFF_TEST_PG_BIN/postgres" --version
+          "$WHYDIFF_TEST_PG_BIN/initdb" --version
+          "$WHYDIFF_TEST_PG_BIN/pg_ctl" --version
+          openssl version
       - run: uv run ruff check src tests examples
       - run: uv run ruff format --check src tests examples
       - run: uv run mypy
