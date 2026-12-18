@@ -224,8 +224,14 @@ def test_cli_preserves_ca_path_and_adds_transport_hint(
     root, tls_port, _, _ = servers
     missing_ca = root / ".postgresql" / "root.crt"
     monkeypatch.setenv("PGPASSWORD", "postgres")
-    uri = "postgresql://localhost/?" + urlencode(
-        {"port": tls_port, "sslrootcert": str(missing_ca), "sslpassword": PASSWORD}
+    # Give libpq two attempts regardless of how localhost resolves.
+    uri = "postgresql://localhost,localhost/?" + urlencode(
+        {
+            "hostaddr": "127.0.0.1,127.0.0.1",
+            "port": tls_port,
+            "sslrootcert": str(missing_ca),
+            "sslpassword": PASSWORD,
+        }
     )
     args = ["diff", uri, "t", uri, "t", "-k", "id", "-vv"]
 
@@ -236,7 +242,10 @@ def test_cli_preserves_ca_path_and_adds_transport_hint(
     assert "--allow-insecure-source for a trusted local database" in err
     assert "--allow-insecure-target" not in err
     advice = "change sslmode to disable server certificate verification"
-    assert err.count(f"{advice} (requires an explicit whydiff transport opt-in)") == 2
+    annotated_advice = f"{advice} (requires an explicit whydiff transport opt-in)"
+    diagnostic, traceback = err.split("Traceback (most recent call last):", 1)
+    for section in (diagnostic, traceback):
+        assert section.count(advice) == section.count(annotated_advice) > 0
     assert PASSWORD not in err
 
 
