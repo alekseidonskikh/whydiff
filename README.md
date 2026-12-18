@@ -190,6 +190,11 @@ connecting. This applies to every TCP address, including loopback and every
 host in a list. A TLS failure never causes a retry with a weaker policy.
 Disabling GSSAPI transport encryption still allows GSSAPI authentication.
 
+The CLI adds a hint when it recognizes an English TLS diagnostic from libpq or
+the server. With localized diagnostics, the driver message may be the only
+detail shown. If PostgreSQL reports that no `pg_hba.conf` rule matches a TLS
+connection, check the server's access rules for that connection.
+
 | libpq mode | TLS | Certificate chain | Hostname |
 |---|---|---|---|
 | `verify-full` | Required | Verified | Verified |

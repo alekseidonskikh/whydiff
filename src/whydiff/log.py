@@ -49,6 +49,8 @@ class _SafeFormatter(logging.Formatter):
         # formatter's metadata or assembling the traceback with the message.
         record = copy(record)
         message = record.getMessage()
+        # Callers that set credentials_redacted must redact every argument and
+        # any dynamic text in the message template before logging.
         record.msg = message if getattr(record, "credentials_redacted", False) else redact(message)
         record.args = ()
         if record.exc_info and not record.exc_text:

@@ -169,6 +169,25 @@ def test_cli_suggests_only_the_failing_strict_connection_flag(
     assert opened.close.call_count == (side == "target")
 
 
+def test_cli_suggests_checking_hba_rules_for_a_tls_rejection(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    psycopg = pytest.importorskip("psycopg")
+    message = (
+        'connection to server at "127.0.0.1", port 5432 failed: '
+        'FATAL: no pg_hba.conf entry for host "127.0.0.1", user "reader", '
+        'database "example", SSL encryption'
+    )
+    monkeypatch.setattr(cli, "connect", Mock(side_effect=psycopg.OperationalError(message)))
+    uri = "postgresql://localhost/example"
+    assert main(["diff", uri, "t", uri, "t", "-k", "id"]) == 2
+    error, hint = capsys.readouterr().err.splitlines()
+    assert error == f"whydiff: error: {message}"
+    assert "Check pg_hba.conf for a rule that allows this TLS connection" in hint
+    assert "--allow-insecure-source" in hint
+    assert "sslrootcert" not in hint
+
+
 @pytest.mark.parametrize(
     "message",
     [
@@ -176,6 +195,9 @@ def test_cli_suggests_only_the_failing_strict_connection_flag(
         "failed to resolve host 'sslmode-certificate.invalid'",
         'connection to server at "localhost", port 5432 failed: '
         'FATAL: password authentication failed for user "certificate"',
+        'connection to server at "localhost", port 5432 failed: '
+        'FATAL: no pg_hba.conf entry for host "127.0.0.1", user "reader", '
+        'database "example", no encryption',
     ],
 )
 def test_cli_omits_transport_hint_for_unrelated_failures(
