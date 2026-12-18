@@ -23,6 +23,7 @@ from functools import partial
 
 from whydiff import defaults
 from whydiff.connectors.base import Connector, get_columns, resolve_table
+from whydiff.connectors.duckdb import comparison_scope
 from whydiff.constants import MAX_BUCKETS
 from whydiff.diagnose import diagnose
 from whydiff.dialects.base import check_filter
@@ -92,87 +93,92 @@ def diff_tables(
             raise ValueError(f"{name} must be at least {least}")
     parallel = source is not target
     conns = (source, target)
-    src_ref, tgt_ref = _both(
-        parallel,
-        partial(resolve_table, source, src_ref, "source table"),
-        partial(resolve_table, target, tgt_ref, "target table"),
-        conns,
-    )
-    log.info(
-        "diff %s:%s -> %s:%s, key %s",
-        redact(str(source.dialect.name), public_value=True),
-        redact(str(src_ref)),
-        redact(str(target.dialect.name), public_value=True),
-        redact(str(tgt_ref)),
-        redact(", ".join(key)),
-        extra={"credentials_redacted": True},
-    )
-    log.debug("normalization: %s", rules.model_dump())
-
-    # 1. schema
-    src_cols, tgt_cols = _both(
-        parallel,
-        lambda: get_columns(source, src_ref, "source columns"),
-        lambda: get_columns(target, tgt_ref, "target columns"),
-        conns,
-    )
-    keys, values, schema = _prepare_schema(src_cols, tgt_cols, key, columns, exclude)
-    compared = [*keys, *values]
-    log.info(
-        "schema: %d columns compared, %d only in source, %d only in target, %d type mismatches",
-        len(compared),
-        len(schema.only_in_source),
-        len(schema.only_in_target),
-        len(schema.type_mismatches),
-    )
-    for m in schema.type_mismatches:
+    with comparison_scope(source, target):
+        src_ref, tgt_ref = _both(
+            parallel,
+            partial(resolve_table, source, src_ref, "source table"),
+            partial(resolve_table, target, tgt_ref, "target table"),
+            conns,
+        )
         log.info(
-            "  %s: %s vs %s, compared as %s", m.column, m.source_type, m.target_type, m.compared_as
+            "diff %s:%s -> %s:%s, key %s",
+            redact(str(source.dialect.name), public_value=True),
+            redact(str(src_ref)),
+            redact(str(target.dialect.name), public_value=True),
+            redact(str(tgt_ref)),
+            redact(", ".join(key)),
+            extra={"credentials_redacted": True},
         )
-    src = _Side(
-        "source",
-        source,
-        src_ref,
-        [p.source for p in keys],
-        [p.source for p in compared],
-        [p.source for p in values],
-        where,
-    )
-    tgt = _Side(
-        "target",
-        target,
-        tgt_ref,
-        [p.target for p in keys],
-        [p.target for p in compared],
-        [p.target for p in values],
-        tgt_where,
-    )
+        log.debug("normalization: %s", rules.model_dump())
 
-    # 2. counts
-    n_src, n_tgt = _both(parallel, src.count, tgt.count, conns)
-    buckets = max(1, min(MAX_BUCKETS, math.ceil(max(n_src, n_tgt) / bucket_size)))
-    log.info("rows: %s in source, %s in target", f"{n_src:,}", f"{n_tgt:,}")
-
-    duplicate_src: int | None = None
-    duplicate_tgt: int | None = None
-    if count_duplicate_keys:
-        duplicate_src, duplicate_tgt = _both(
-            parallel, src.duplicate_key_rows, tgt.duplicate_key_rows, conns
+        # 1. schema
+        src_cols, tgt_cols = _both(
+            parallel,
+            lambda: get_columns(source, src_ref, "source columns"),
+            lambda: get_columns(target, tgt_ref, "target columns"),
+            conns,
+        )
+        keys, values, schema = _prepare_schema(src_cols, tgt_cols, key, columns, exclude)
+        compared = [*keys, *values]
+        log.info(
+            "schema: %d columns compared, %d only in source, %d only in target, %d type mismatches",
+            len(compared),
+            len(schema.only_in_source),
+            len(schema.only_in_target),
+            len(schema.type_mismatches),
+        )
+        for m in schema.type_mismatches:
+            log.info(
+                "  %s: %s vs %s, compared as %s",
+                m.column,
+                m.source_type,
+                m.target_type,
+                m.compared_as,
+            )
+        src = _Side(
+            "source",
+            source,
+            src_ref,
+            [p.source for p in keys],
+            [p.source for p in compared],
+            [p.source for p in values],
+            where,
+        )
+        tgt = _Side(
+            "target",
+            target,
+            tgt_ref,
+            [p.target for p in keys],
+            [p.target for p in compared],
+            [p.target for p in values],
+            tgt_where,
         )
 
-    rows_src, rows_tgt, stats = _hash_diff(
-        src,
-        tgt,
-        rules,
-        parallel=parallel,
-        conns=conns,
-        buckets=buckets,
-        leaf_size=leaf_size,
-        bisection_factor=bisection_factor,
-        bisection_threshold=bisection_threshold,
-        max_bisection_levels=max_bisection_levels,
-        max_rows=max_rows,
-    )
+        # 2. counts
+        n_src, n_tgt = _both(parallel, src.count, tgt.count, conns)
+        buckets = max(1, min(MAX_BUCKETS, math.ceil(max(n_src, n_tgt) / bucket_size)))
+        log.info("rows: %s in source, %s in target", f"{n_src:,}", f"{n_tgt:,}")
+
+        duplicate_src: int | None = None
+        duplicate_tgt: int | None = None
+        if count_duplicate_keys:
+            duplicate_src, duplicate_tgt = _both(
+                parallel, src.duplicate_key_rows, tgt.duplicate_key_rows, conns
+            )
+
+        rows_src, rows_tgt, stats = _hash_diff(
+            src,
+            tgt,
+            rules,
+            parallel=parallel,
+            conns=conns,
+            buckets=buckets,
+            leaf_size=leaf_size,
+            bisection_factor=bisection_factor,
+            bisection_threshold=bisection_threshold,
+            max_bisection_levels=max_bisection_levels,
+            max_rows=max_rows,
+        )
     truncated = stats.inspected < stats.segments
 
     result = DiffResult(

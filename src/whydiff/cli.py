@@ -173,7 +173,7 @@ def _parser() -> argparse.ArgumentParser:
     d.add_argument(
         "--no-snapshot",
         action="store_true",
-        help="do not hold one REPEATABLE READ transaction for the whole diff (Postgres)",
+        help="allow data to change between diff queries (PostgreSQL, Greenplum, DuckDB)",
     )
     d.add_argument(
         "--allow-insecure-source",

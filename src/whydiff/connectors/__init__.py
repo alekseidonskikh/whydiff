@@ -24,8 +24,8 @@ def connect(
 ) -> Connector:
     """Open a read-only connection.
 
-    ``statement_timeout`` (seconds), ``snapshot`` and ``allow_insecure_transport``
-    apply to Postgres and Greenplum.
+    ``snapshot`` applies to every supported database. ``statement_timeout``
+    (seconds) and ``allow_insecure_transport`` apply to Postgres and Greenplum.
     """
     scheme, sep, rest = uri.partition("://")
     if not sep:
@@ -46,7 +46,7 @@ def connect(
     elif scheme == "duckdb":
         from whydiff.connectors.duckdb import DuckDBConnector
 
-        conn = DuckDBConnector(rest or ":memory:")
+        conn = DuckDBConnector(rest or ":memory:", snapshot=snapshot)
     else:
         supported = ", ".join(f"{s}://" for s in SUPPORTED_SCHEMES)
         raise ValueError(f"Unsupported database scheme {scheme!r}; supported: {supported}")
