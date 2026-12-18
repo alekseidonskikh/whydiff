@@ -169,14 +169,15 @@ def test_cli_suggests_only_the_failing_strict_connection_flag(
     assert opened.close.call_count == (side == "target")
 
 
+@pytest.mark.parametrize("suffix", ["", " (TLS connections are disabled for this role)"])
 def test_cli_suggests_checking_hba_rules_for_a_tls_rejection(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    suffix: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     psycopg = pytest.importorskip("psycopg")
     message = (
         'connection to server at "127.0.0.1", port 5432 failed: '
         'FATAL: no pg_hba.conf entry for host "127.0.0.1", user "reader", '
-        'database "example", SSL encryption'
+        f'database "example", SSL encryption{suffix}'
     )
     monkeypatch.setattr(cli, "connect", Mock(side_effect=psycopg.OperationalError(message)))
     uri = "postgresql://localhost/example"
@@ -198,6 +199,9 @@ def test_cli_suggests_checking_hba_rules_for_a_tls_rejection(
         'connection to server at "localhost", port 5432 failed: '
         'FATAL: no pg_hba.conf entry for host "127.0.0.1", user "reader", '
         'database "example", no encryption',
+        'connection to server at "localhost", port 5432 failed: '
+        'FATAL: no pg_hba.conf entry for host "127.0.0.1", user "reader", '
+        'database "example", SSL encryption", no encryption',
     ],
 )
 def test_cli_omits_transport_hint_for_unrelated_failures(
@@ -278,6 +282,20 @@ def test_cli_errors_hide_passwords(capsys: pytest.CaptureFixture[str]) -> None:
     err = capsys.readouterr().err
     assert code == 2
     assert "s3cr3t" not in err and "Unsupported" in err
+
+
+@pytest.mark.parametrize("password", ["q7", "synthetic-password"])
+def test_argparse_masks_credentials_embedded_in_invalid_option_values(
+    password: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    uri = f"postgresql://reader:{password}@localhost/db"
+    args = ["diff", uri, "t", uri, "t", "-k", "id", "--max-rows", f"pre{password}post"]
+    with pytest.raises(SystemExit) as exc:
+        main(args)
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert "invalid int value: 'pre***post'" in error
+    assert password not in error
 
 
 @pytest.mark.parametrize("extra", [[], ["--max-rows"]])
@@ -386,6 +404,29 @@ def test_connection_error_masks_raw_space_username(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "connection-secret" not in captured.err
+
+
+@pytest.mark.parametrize("password", ["q7", "synthetic-password", "SSL"])
+@pytest.mark.parametrize("diagnostic", ["connection refused", "SSL error"])
+def test_connection_error_and_traceback_mask_embedded_credentials(
+    password: str,
+    diagnostic: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    psycopg = pytest.importorskip("psycopg")
+    error = psycopg.OperationalError(f"{diagnostic}: pre{password}post")
+    monkeypatch.setattr(psycopg, "connect", Mock(side_effect=error))
+    uri = f"postgresql://reader:{password}@localhost/db"
+
+    assert main(["diff", uri, "t", uri, "t", "-k", "id", "-vv"]) == 2
+    stderr = capsys.readouterr().err
+    message, traceback = stderr.split("Traceback (most recent call last):", 1)
+    shown_diagnostic = diagnostic.replace(password, "***")
+    assert f"whydiff: error: {shown_diagnostic}: pre***post" in message
+    assert f"OperationalError: {shown_diagnostic}: pre***post" in traceback
+    assert password not in stderr
+    assert ("whydiff requires verified TLS" in message) == (diagnostic == "SSL error")
 
 
 @pytest.mark.parametrize("failing_side", ["source", "target"])

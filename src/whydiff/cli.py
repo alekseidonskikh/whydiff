@@ -26,7 +26,7 @@ from whydiff.normalize import NormalizationRules
 from whydiff.report import DiffResult, Status, render_text
 from whydiff.security.redact import (
     credential_scope,
-    redact,
+    redact_error,
     redact_report_filter,
     redact_report_value,
     remember_credentials,
@@ -53,7 +53,9 @@ _TLS_DIAGNOSTIC = re.compile(
     r"could not (?:open|read|load|create|initialize|establish|get) "
     r"(?:\w+ )*(?:SSL|TLS|certificate|root\.crt)\b|"
     r"(?:invalid )?ssl(?:mode|rootcert)\b|"
-    r"(?P<hba>FATAL:[ \t]+no pg_hba\.conf entry for host [^\r\n]+, SSL encryption[ \t]*$))",
+    r'(?P<hba>FATAL:[ \t]+no pg_hba\.conf entry for host [^\r\n]+", SSL encryption\b'
+    # A quoted database name can itself include an apparent encryption field.
+    r'(?![^\r\n]*", (?:no|GSS) encryption\b)))',
     re.IGNORECASE | re.MULTILINE,
 )
 _LIBPQ_DOWNGRADE_ADVICE = "change sslmode to disable server certificate verification"
@@ -68,7 +70,7 @@ def _clarify_libpq_advice(message: str) -> str:
 
 class _ArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
-        super().error(printable(redact(message)))
+        super().error(printable(redact_error(message)))
 
 
 class _ConnectionInputError(ValueError):
@@ -207,8 +209,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     password = os.environ.get("PGPASSWORD", "")
     # Argparse can echo a full URI or an option's value before validation.
-    with credential_scope([], password=password):
-        remember_credentials(*(arg[uri.start() :] for arg in argv if (uri := URI.search(arg))))
+    uris = [arg[uri.start() :] for arg in argv if (uri := URI.search(arg))]
+    with credential_scope(uris, password=password):
+        remember_credentials(*uris)
         args = _parser().parse_args(argv)
     with credential_scope([args.source, args.target], password=password):
         return _run(args)
@@ -283,7 +286,7 @@ def _run(args: argparse.Namespace) -> int:
         # the fields that can fail are named like their options, so the message names the flag
         for err in exc.errors():
             flag = "--" + str(err["loc"][0]).replace("_", "-")
-            print(f"whydiff: error: {flag}: {redact(err['msg'])}", file=sys.stderr)
+            print(f"whydiff: error: {flag}: {printable(redact_error(err['msg']))}", file=sys.stderr)
         return 2
     source_scheme = args.source.partition("://")[0].lower()
     target_scheme = args.target.partition("://")[0].lower()
@@ -345,10 +348,11 @@ def _run(args: argparse.Namespace) -> int:
     except Exception as exc:
         message = str(exc)
         tls_match = _TLS_DIAGNOSTIC.search(message) if strict_connection_side is not None else None
+        # Classify the original diagnostic, then mask it before rewriting advice.
+        message = redact_error(message)
         if tls_match:
             message = _clarify_libpq_advice(message)
-        # drivers may echo the connection string, so passwords are hidden
-        print(f"whydiff: error: {printable(redact(message))}", file=sys.stderr)
+        print(f"whydiff: error: {printable(message)}", file=sys.stderr)
         if tls_match:
             flag = f"--allow-insecure-{strict_connection_side}"
             if tls_match["hba"]:
@@ -360,7 +364,8 @@ def _run(args: argparse.Namespace) -> int:
                 advice = f"Use sslrootcert=... or pass {flag} for a trusted local database."
             print(f"whydiff requires verified TLS by default. {advice}", file=sys.stderr)
         if tls_match and log.isEnabledFor(DEBUG):
-            log.debug("traceback\n%s", _clarify_libpq_advice(traceback.format_exc().rstrip()))
+            trace = redact_error(traceback.format_exc()).rstrip()
+            log.debug("traceback\n%s", _clarify_libpq_advice(trace))
         else:
             log.debug("traceback", exc_info=True)
         return 2

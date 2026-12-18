@@ -28,7 +28,19 @@ def _remember_libpq_credentials(pgconn: PGconn | None) -> None:
 
 def _log_transport_opt_in(pgconn: PGconn, host: str) -> None:
     if pgconn.ssl_in_use:
-        log.info("PostgreSQL transport opt-in for %r. TLS is in use.", host)
+        # libpq resolves sslmode from explicit options, service files and the environment.
+        sslmode = next((opt.val for opt in pgconn.info if opt.keyword == b"sslmode"), None)
+        if sslmode == b"verify-full":
+            log.info(
+                "PostgreSQL transport opt-in for %r. TLS is in use with sslmode=verify-full.", host
+            )
+        else:
+            log.warning(
+                "PostgreSQL transport opt-in for %r. TLS is in use with sslmode=%s. "
+                "Full server identity verification requires sslmode=verify-full.",
+                host,
+                sslmode.decode("ascii", errors="replace") if sslmode else "unknown",
+            )
         return
     gss_mode = next((opt.val for opt in pgconn.info if opt.keyword == b"gssencmode"), None)
     # psycopg exposes TLS status, but it does not report whether GSSAPI

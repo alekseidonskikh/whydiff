@@ -228,6 +228,12 @@ def redact(text: str, *, public_value: bool = False) -> str:
     )
 
 
+def redact_error(text: str) -> str:
+    """Mask known credentials anywhere in an error or traceback."""
+    known = KNOWN.get()
+    return _redact(text, known.values if known is not None else (), whole_tokens=False)
+
+
 def redact_connection_uri(uri: str) -> str:
     """Mask a successful connection URI while keeping its public fields readable."""
     known = KNOWN.get()
@@ -279,11 +285,18 @@ def _redact(
     text: str,
     values: Iterable[str],
     *,
+    whole_tokens: bool = True,
     structural: bool = True,
     public: Collection[tuple[int, int]] = (),
 ) -> str:
     spans = [(field.start, field.end) for field in _credentials(text)] if structural else []
     for value in values:
+        if not whole_tokens:
+            start = text.find(value)
+            while start >= 0:
+                spans.append((start, start + len(value)))
+                start = text.find(value, start + 1)
+            continue
         spans.extend(
             match.span()
             for match in re.finditer(rf"(?<!\w){re.escape(value)}(?!\w)", text)

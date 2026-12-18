@@ -19,6 +19,8 @@ make_conninfo = conninfo.make_conninfo
 @pytest.fixture
 def driver_connect(monkeypatch: pytest.MonkeyPatch) -> Mock:
     driver_connect = Mock()
+    driver_connect.return_value.pgconn.ssl_in_use = False
+    driver_connect.return_value.pgconn.info = []
     monkeypatch.setattr(psycopg, "connect", driver_connect)
     monkeypatch.setattr(PostgresConnector, "_set_up", Mock())
     return driver_connect
@@ -111,10 +113,24 @@ def test_connect_forwards_postgres_transport_policy(
 
 
 @pytest.mark.parametrize(
-    "mode", [None, "disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
+    ("mode", "effective_mode", "level"),
+    [
+        (None, None, logging.WARNING),
+        (None, "prefer", logging.WARNING),
+        (None, "verify-full", logging.INFO),
+        ("allow", "allow", logging.WARNING),
+        ("prefer", "prefer", logging.WARNING),
+        ("require", "require", logging.WARNING),
+        ("verify-ca", "verify-ca", logging.WARNING),
+        ("verify-full", "verify-full", logging.INFO),
+    ],
 )
 def test_opt_in_preserves_libpq_transport_options(
-    mode: str | None, driver_connect: Mock, caplog: pytest.LogCaptureFixture
+    mode: str | None,
+    effective_mode: str | None,
+    level: int,
+    driver_connect: Mock,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     dsn = make_conninfo(
         host="synth-host",
@@ -123,7 +139,10 @@ def test_opt_in_preserves_libpq_transport_options(
         sslmode=mode,
         gssencmode="prefer",
     )
-    driver_connect.return_value.pgconn.ssl_in_use = True
+    pgconn = driver_connect.return_value.pgconn
+    pgconn.ssl_in_use = True
+    if effective_mode is not None:
+        pgconn.info = [Mock(keyword=b"sslmode", val=effective_mode.encode("ascii"))]
     driver_connect.return_value.info.host = "db.example.test"
     with caplog.at_level(logging.INFO, logger="whydiff.connect"):
         PostgresConnector(dsn, allow_insecure_transport=True).close()
@@ -132,10 +151,14 @@ def test_opt_in_preserves_libpq_transport_options(
         "application_name": "whydiff",
     }
     (record,) = caplog.records
-    assert record.levelno == logging.INFO
-    assert record.getMessage() == (
-        "PostgreSQL transport opt-in for 'db.example.test'. TLS is in use."
+    assert record.levelno == level
+    expected = (
+        "PostgreSQL transport opt-in for 'db.example.test'. "
+        f"TLS is in use with sslmode={effective_mode or 'unknown'}."
     )
+    if level == logging.WARNING:
+        expected += " Full server identity verification requires sslmode=verify-full."
+    assert record.getMessage() == expected
 
 
 def test_opt_in_does_not_confuse_gssapi_encryption_with_plaintext(

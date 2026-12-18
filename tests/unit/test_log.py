@@ -88,19 +88,20 @@ def test_log_records_hide_passwords_in_tracebacks() -> None:
     assert "\x1b" not in out
 
 
-def test_log_records_mask_known_credentials_in_chained_exceptions() -> None:
+@pytest.mark.parametrize("password", ["q7", "synth-credential"])
+def test_log_records_mask_known_credentials_in_chained_exceptions(password: str) -> None:
     stream = io.StringIO()
     configure_logging(2, stream=stream)
-    with credential_scope([], password="synth-credential"):
+    with credential_scope([], password=password):
         try:
             try:
-                raise ValueError("driver said synth-credential")
+                raise ValueError(f"driver said pre{password}post")
             except ValueError as exc:
-                raise RuntimeError("setup failed for synth-credential") from exc
+                raise RuntimeError(f"setup failed for pre{password}post") from exc
         except RuntimeError:
-            get_logger("cli").debug("context %s", "synth-credential", exc_info=True)
+            get_logger("cli").debug("context pre%spost", password, exc_info=True)
     out = stream.getvalue()
-    assert "synth-credential" not in out
-    assert "context ***" in out
-    assert "ValueError: driver said ***" in out
-    assert "RuntimeError: setup failed for ***" in out
+    assert password not in out
+    assert "context pre***post" in out
+    assert "ValueError: driver said pre***post" in out
+    assert "RuntimeError: setup failed for pre***post" in out

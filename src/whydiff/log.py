@@ -21,7 +21,7 @@ from typing import TextIO
 
 from whydiff.constants import LOGGER_NAME, SQL_LOG_LIMIT
 from whydiff.security.redact import redact as redact
-from whydiff.security.redact import redact_report_filter
+from whydiff.security.redact import redact_error, redact_report_filter
 
 
 def get_logger(name: str | None = None) -> logging.Logger:
@@ -50,15 +50,20 @@ class _SafeFormatter(logging.Formatter):
         record = copy(record)
         message = record.getMessage()
         # Callers that set credentials_redacted must redact every argument and
-        # any dynamic text in the message template before logging.
-        record.msg = message if getattr(record, "credentials_redacted", False) else redact(message)
+        # any dynamic text in the message template before logging progress.
+        if record.levelno >= logging.ERROR or record.exc_info or record.exc_text:
+            record.msg = redact_error(message)
+        elif not getattr(record, "credentials_redacted", False):
+            record.msg = redact(message)
+        else:
+            record.msg = message
         record.args = ()
         if record.exc_info and not record.exc_text:
             record.exc_text = self.formatException(record.exc_info)
         if record.exc_text:
-            record.exc_text = redact(record.exc_text)
+            record.exc_text = redact_error(record.exc_text)
         if record.stack_info:
-            record.stack_info = redact(record.stack_info)
+            record.stack_info = redact_error(record.stack_info)
         return printable(super().format(record))
 
 
