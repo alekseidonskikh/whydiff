@@ -169,6 +169,25 @@ def test_cli_suggests_only_the_failing_strict_connection_flag(
     assert opened.close.call_count == (side == "target")
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        'connection to server at "ssl.example.test", port 5432 failed: Connection refused',
+        "failed to resolve host 'sslmode-certificate.invalid'",
+        'connection to server at "localhost", port 5432 failed: '
+        'FATAL: password authentication failed for user "certificate"',
+    ],
+)
+def test_cli_omits_transport_hint_for_unrelated_failures(
+    message: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    psycopg = pytest.importorskip("psycopg")
+    monkeypatch.setattr(cli, "connect", Mock(side_effect=psycopg.OperationalError(message)))
+    uri = "postgresql://localhost/db"
+    assert main(["diff", uri, "t", uri, "t", "-k", "id"]) == 2
+    assert capsys.readouterr().err == f"whydiff: error: {message}\n"
+
+
 def test_cli_warns_when_transport_flags_are_used_for_duckdb(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

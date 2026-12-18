@@ -48,7 +48,8 @@ class _SafeFormatter(logging.Formatter):
         # Leave other handlers' records alone and mask text before adding the
         # formatter's metadata or assembling the traceback with the message.
         record = copy(record)
-        record.msg = redact(record.getMessage())
+        message = record.getMessage()
+        record.msg = message if getattr(record, "credentials_redacted", False) else redact(message)
         record.args = ()
         if record.exc_info and not record.exc_text:
             record.exc_text = self.formatException(record.exc_info)

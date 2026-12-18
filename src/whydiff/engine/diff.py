@@ -31,7 +31,7 @@ from whydiff.engine.parallel import _both
 from whydiff.engine.rows import _compare_rows
 from whydiff.engine.schema import _diagnosis_family, _prepare_schema
 from whydiff.engine.side import _Side
-from whydiff.log import get_logger
+from whydiff.log import get_logger, redact
 from whydiff.model import TableRef
 from whydiff.normalize.rules import NormalizationRules
 from whydiff.report.models import DiffResult, RowCounts, Status
@@ -100,11 +100,12 @@ def diff_tables(
     )
     log.info(
         "diff %s:%s -> %s:%s, key %s",
-        source.dialect.name,
-        src_ref,
-        target.dialect.name,
-        tgt_ref,
-        ", ".join(key),
+        redact(str(source.dialect.name), public_value=True),
+        redact(str(src_ref)),
+        redact(str(target.dialect.name), public_value=True),
+        redact(str(tgt_ref)),
+        redact(", ".join(key)),
+        extra={"credentials_redacted": True},
     )
     log.debug("normalization: %s", rules.model_dump())
 

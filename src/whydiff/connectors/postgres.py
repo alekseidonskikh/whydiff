@@ -26,18 +26,18 @@ def _remember_libpq_credentials(pgconn: PGconn | None) -> None:
     remember_credentials(*(value.decode(errors="replace") for value in values))
 
 
-def _warn_insecure_transport(pgconn: PGconn, host: str) -> None:
+def _log_transport_opt_in(pgconn: PGconn, host: str) -> None:
     if pgconn.ssl_in_use:
-        status = "TLS is in use"
-    else:
-        gss_mode = next((opt.val for opt in pgconn.info if opt.keyword == b"gssencmode"), None)
-        # psycopg exposes TLS status, but it does not report whether GSSAPI
-        # transport encryption actually negotiated a session.
-        status = (
-            "the connection is not encrypted"
-            if gss_mode in (None, b"disable")
-            else "TLS is not in use and the connection may be unencrypted"
-        )
+        log.info("PostgreSQL transport opt-in for %r. TLS is in use.", host)
+        return
+    gss_mode = next((opt.val for opt in pgconn.info if opt.keyword == b"gssencmode"), None)
+    # psycopg exposes TLS status, but it does not report whether GSSAPI
+    # transport encryption actually negotiated a session.
+    status = (
+        "the connection is not encrypted"
+        if gss_mode in (None, b"disable")
+        else "TLS is not in use and the connection may be unencrypted"
+    )
     log.warning("PostgreSQL transport opt-in for %r. %s.", host, status)
 
 
@@ -107,7 +107,7 @@ class PostgresConnector:
         try:
             _remember_libpq_credentials(self._conn.pgconn)
             if allow_insecure_transport:
-                _warn_insecure_transport(self._conn.pgconn, self._conn.info.host)
+                _log_transport_opt_in(self._conn.pgconn, self._conn.info.host)
             self._conn.read_only = True
             if snapshot:
                 self._conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ

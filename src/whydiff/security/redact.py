@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Generator, Iterable, Iterator, Sequence
+from collections.abc import Collection, Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import Context
 from typing import NamedTuple
@@ -218,10 +218,38 @@ def credential_scope(
         KNOWN.reset(token)
 
 
-def redact(text: str) -> str:
+def redact(text: str, *, public_value: bool = False) -> str:
     """Mask explicit passwords and whole, sufficiently long credential tokens."""
     known = KNOWN.get()
-    return _redact(text, known.unlabelled_values if known is not None else ())
+    return _redact(
+        text,
+        known.unlabelled_values if known is not None else (),
+        public=((0, len(text)),) if public_value else (),
+    )
+
+
+def redact_connection_uri(uri: str) -> str:
+    """Mask a successful connection URI while keeping its public fields readable."""
+    known = KNOWN.get()
+    if known is None:
+        return _redact(uri, ())
+    scheme, separator, rest = uri.partition("://")
+    authority_start = len(scheme) + len(separator)
+    public = {(0, len(scheme))}
+    if scheme.lower() in POSTGRES_SCHEMES:
+        authority = rest.partition("/")[0]
+        userinfo, at, _ = authority.partition("@")
+        host_start = 0
+        if at:
+            user = userinfo.partition(":")[0]
+            public.add((authority_start, authority_start + len(user)))
+            host_start = len(userinfo) + 1
+        location = rest[host_start:].partition("?")[0]
+        host, slash, database = location.partition("/")
+        if slash:
+            start = authority_start + host_start + len(host) + 1
+            public.add((start, start + len(database)))
+    return _redact(uri, known.unlabelled_values, public=public)
 
 
 def redact_report_value(value: str | None) -> str | None:
@@ -247,11 +275,19 @@ def redact_report_filter(value: str | None) -> str | None:
     return SQL_FILTER_QUOTED.sub(replace_literal, value)
 
 
-def _redact(text: str, values: Iterable[str], *, structural: bool = True) -> str:
+def _redact(
+    text: str,
+    values: Iterable[str],
+    *,
+    structural: bool = True,
+    public: Collection[tuple[int, int]] = (),
+) -> str:
     spans = [(field.start, field.end) for field in _credentials(text)] if structural else []
     for value in values:
         spans.extend(
-            match.span() for match in re.finditer(rf"(?<!\w){re.escape(value)}(?!\w)", text)
+            match.span()
+            for match in re.finditer(rf"(?<!\w){re.escape(value)}(?!\w)", text)
+            if match.span() not in public
         )
 
     # Merge on the original text so partial matches cannot uncover a suffix.

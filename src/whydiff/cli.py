@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
+import traceback
 from collections.abc import Sequence
 from contextlib import ExitStack
+from logging import DEBUG
 from typing import NoReturn
 
 from pydantic import ValidationError
@@ -40,6 +43,26 @@ log = get_logger("cli")
 
 #: Log verbosity without -v/-q: 0 warnings, 1 info, 2 debug.
 VERBOSITY_ENV = "WHYDIFF_VERBOSITY"
+
+# Match the start of a libpq diagnostic so quoted host and role names do not
+# turn unrelated connection failures into TLS errors.
+_TLS_DIAGNOSTIC = re.compile(
+    r"(?:^|, port \d+ failed: |^connection failed: )[ \t]*"
+    r"(?:SSL\b|TLS\b|server does not support SSL\b|"
+    r"(?:(?:root|server|client) )?certificate\b|"
+    r"could not (?:open|read|load|create|initialize|establish|get) "
+    r"(?:\w+ )*(?:SSL|TLS|certificate|root\.crt)\b|"
+    r"(?:invalid )?ssl(?:mode|rootcert)\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_LIBPQ_DOWNGRADE_ADVICE = "change sslmode to disable server certificate verification"
+
+
+def _clarify_libpq_advice(message: str) -> str:
+    return message.replace(
+        _LIBPQ_DOWNGRADE_ADVICE,
+        f"{_LIBPQ_DOWNGRADE_ADVICE} (requires an explicit whydiff transport opt-in)",
+    )
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -319,15 +342,22 @@ def _run(args: argparse.Namespace) -> int:
         print(f"whydiff: error: {exc}", file=sys.stderr)
         return 2
     except Exception as exc:
+        message = str(exc)
+        tls_failure = strict_connection_side is not None and _TLS_DIAGNOSTIC.search(message)
+        if tls_failure:
+            message = _clarify_libpq_advice(message)
         # drivers may echo the connection string, so passwords are hidden
-        print(f"whydiff: error: {printable(redact(str(exc)))}", file=sys.stderr)
-        if strict_connection_side is not None:
+        print(f"whydiff: error: {printable(redact(message))}", file=sys.stderr)
+        if tls_failure:
             print(
                 "whydiff requires verified TLS by default. Use sslrootcert=... or pass "
                 f"--allow-insecure-{strict_connection_side} for a trusted local database.",
                 file=sys.stderr,
             )
-        log.debug("traceback", exc_info=True)
+        if tls_failure and log.isEnabledFor(DEBUG):
+            log.debug("traceback\n%s", _clarify_libpq_advice(traceback.format_exc().rstrip()))
+        else:
+            log.debug("traceback", exc_info=True)
         return 2
     report = _mask_report(result)
     print(report.model_dump_json(indent=2) if args.json else render_text(report))
