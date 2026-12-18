@@ -52,7 +52,8 @@ _TLS_DIAGNOSTIC = re.compile(
     r"(?:(?:root|server|client) )?certificate\b|"
     r"could not (?:open|read|load|create|initialize|establish|get) "
     r"(?:\w+ )*(?:SSL|TLS|certificate|root\.crt)\b|"
-    r"(?:invalid )?ssl(?:mode|rootcert)\b)",
+    r"(?:invalid )?ssl(?:mode|rootcert)\b|"
+    r"(?P<hba>FATAL:[ \t]+no pg_hba\.conf entry for host [^\r\n]+, SSL encryption[ \t]*$))",
     re.IGNORECASE | re.MULTILINE,
 )
 _LIBPQ_DOWNGRADE_ADVICE = "change sslmode to disable server certificate verification"
@@ -343,18 +344,22 @@ def _run(args: argparse.Namespace) -> int:
         return 2
     except Exception as exc:
         message = str(exc)
-        tls_failure = strict_connection_side is not None and _TLS_DIAGNOSTIC.search(message)
-        if tls_failure:
+        tls_match = _TLS_DIAGNOSTIC.search(message) if strict_connection_side is not None else None
+        if tls_match:
             message = _clarify_libpq_advice(message)
         # drivers may echo the connection string, so passwords are hidden
         print(f"whydiff: error: {printable(redact(message))}", file=sys.stderr)
-        if tls_failure:
-            print(
-                "whydiff requires verified TLS by default. Use sslrootcert=... or pass "
-                f"--allow-insecure-{strict_connection_side} for a trusted local database.",
-                file=sys.stderr,
-            )
-        if tls_failure and log.isEnabledFor(DEBUG):
+        if tls_match:
+            flag = f"--allow-insecure-{strict_connection_side}"
+            if tls_match["hba"]:
+                advice = (
+                    "Check pg_hba.conf for a rule that allows this TLS connection. "
+                    f"For a trusted local database configured to accept plaintext, use {flag}."
+                )
+            else:
+                advice = f"Use sslrootcert=... or pass {flag} for a trusted local database."
+            print(f"whydiff requires verified TLS by default. {advice}", file=sys.stderr)
+        if tls_match and log.isEnabledFor(DEBUG):
             log.debug("traceback\n%s", _clarify_libpq_advice(traceback.format_exc().rstrip()))
         else:
             log.debug("traceback", exc_info=True)
