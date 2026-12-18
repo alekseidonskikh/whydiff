@@ -6,7 +6,7 @@ import shlex
 import shutil
 import socket
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlencode
@@ -93,7 +93,9 @@ def _make_certificates(root: Path) -> None:
 
 
 @contextmanager
-def _postgres_server(pg_bin: Path, root: Path, *, ssl: bool) -> Iterator[tuple[int, Path]]:
+def _postgres_server(
+    pg_bin: Path, root: Path, *, ssl: bool
+) -> Generator[tuple[int, Path], None, None]:
     root.mkdir()
     password_file = root / "password"
     password_file.touch(mode=0o600)
