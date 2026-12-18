@@ -134,8 +134,7 @@ an incomplete comparison and suggests a larger budget when nothing fits.
 ## Connections and sensitive data
 
 - PostgreSQL connections and DuckDB database files opened by whydiff are
-  read-only. DuckDB's in-memory mode is not read-only, and a caller-supplied
-  DuckDB connection bypasses the connector's setup; treat it as trusted.
+  read-only. A private DuckDB in-memory database is writable.
 - `--where` and `--target-where` are trusted SQL expressions, not a sandbox.
   The filter check prevents several forms of statement escape but cannot stop
   a subquery from reading other tables. Use least-privilege database roles.
@@ -175,16 +174,67 @@ an incomplete comparison and suggests a larger budget when nothing fits.
   transaction until it is closed. Separate connections do not share one
   snapshot. Long transactions can hold back vacuum; prefer a replica or use
   `--statement-timeout` to limit individual queries. `--no-snapshot` allows
-  the data seen by later queries to change. DuckDB does not currently hold
-  one explicit transaction over the entire diff.
-- DuckDB setup installs and loads ICU before disabling external access and
-  locking configuration. The first use may need network access. If ICU
-  cannot load, time-zone-aware timestamps cannot be compared.
+  the data seen by later queries to change.
 - Reports contain normalized row values, table names and filters. Diagnoses
   can quote values, including at INFO log level, and DEBUG can show SQL.
   `--samples 0` removes examples only; it is not a redaction mode. Keep reports
   and logs private when comparing sensitive data. Python applications configure
   their own logging and do not automatically get the CLI's safe formatter.
+
+### DuckDB connections
+
+`connect("duckdb://...")` and `DuckDBConnector(path)` open and own a connection.
+Use an existing local DuckDB file, opened read-only, or `:memory:` for a private
+writable database. whydiff checks the file format before the driver can load a
+storage extension. Close the connector when finished. Reuse one
+connector to compare tables in the same database. A second managed connection
+to the same open file can be rejected because DuckDB shares instance settings.
+Keep the managed instance exclusive to whydiff and close any caller-created
+cursors before closing its connector.
+
+By default, each `diff_tables()` call starts a transaction on each managed
+DuckDB connection before reading the catalog. All reads on that connection use
+its snapshot. whydiff rolls back the transaction when it finishes reading,
+including after a query failure or interruption. A new comparison takes a new
+snapshot. Separate connections have independent snapshots. Use `--no-snapshot`
+in the CLI or `snapshot=False` when opening a managed connector to allow data
+to change between queries. Leave manual transaction control to the connector
+when using managed snapshots.
+
+During setup whydiff loads ICU, installing it if needed, then disables external
+access and locks configuration. Installing ICU may need network access.
+When ICU loads, the session uses UTC. If ICU is unavailable, comparisons of
+time-zone-aware timestamps fail with the reason. DuckDB can spill to a private
+temporary directory that whydiff creates and removes after closing the managed
+connection. DuckDB can still allow SQL access to that directory and the
+database's own files. Arbitrary external files and URLs are outside those
+exceptions. Use trusted database files and filters. These settings are not a
+sandbox for arbitrary SQL, extensions, UDFs or other connections in the process.
+When sharing an instance under your application's control, use borrowed mode.
+
+To migrate code that already opens its own DuckDB connection, pass
+`trusted_connection=True` explicitly. The caller manages settings, the snapshot
+and closing the raw connection. The wrapper's `close()` leaves the raw handle
+open, and `snapshot` applies only to managed connectors. Query errors and
+interrupts can affect a borrowed transaction according to DuckDB's rules. Keep
+the borrowed connection exclusive to the comparison while it runs, and use one
+wrapper when both sides use that connection.
+
+```python
+from contextlib import closing
+
+import duckdb
+from whydiff import diff_tables
+from whydiff.connectors.duckdb import DuckDBConnector
+
+with closing(duckdb.connect("comparison.duckdb", read_only=True)) as raw:
+    raw.execute("BEGIN TRANSACTION")
+    try:
+        with closing(DuckDBConnector(connection=raw, trusted_connection=True)) as conn:
+            result = diff_tables(conn, "orders", conn, "orders_v2", ["id"])
+    finally:
+        raw.execute("ROLLBACK")
+```
 
 ### PostgreSQL and Greenplum transport
 
