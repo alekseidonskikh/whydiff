@@ -3,7 +3,12 @@ from __future__ import annotations
 import pytest
 
 from whydiff.log import redact
-from whydiff.security.redact import credential_scope, redact_report_value, remember_credentials
+from whydiff.security.redact import (
+    credential_scope,
+    redact_connection_uri,
+    redact_report_value,
+    remember_credentials,
+)
 
 
 @pytest.mark.parametrize(
@@ -134,6 +139,18 @@ def test_known_credentials_mask_overlapping_values() -> None:
     with credential_scope([]):
         remember_credentials("first-secret common", "common second-secret")
         assert redact("first-secret common second-secret") == "***"
+
+
+def test_successful_uri_keeps_public_fields_when_they_match_a_password() -> None:
+    uri = "postgres://postgres:postgres@postgres/postgres?sslpassword=postgres&other=postgres"
+    with credential_scope([uri]):
+        assert redact_connection_uri(uri) == (
+            "postgres://postgres:***@***/postgres?sslpassword=***&other=***"
+        )
+        assert redact_connection_uri("postgres://localhost?other=/postgres") == (
+            "postgres://localhost?other=/***"
+        )
+        assert redact("driver echoed postgres") == "driver echoed ***"
 
 
 def test_report_password_length_uses_the_decoded_value() -> None:

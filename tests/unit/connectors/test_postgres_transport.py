@@ -125,16 +125,17 @@ def test_opt_in_preserves_libpq_transport_options(
     )
     driver_connect.return_value.pgconn.ssl_in_use = True
     driver_connect.return_value.info.host = "db.example.test"
-    with caplog.at_level(logging.WARNING, logger="whydiff.connect"):
+    with caplog.at_level(logging.INFO, logger="whydiff.connect"):
         PostgresConnector(dsn, allow_insecure_transport=True).close()
     assert conninfo_to_dict(driver_connect.call_args.args[0]) == {
         **conninfo_to_dict(dsn),
         "application_name": "whydiff",
     }
-    warnings = [record.getMessage() for record in caplog.records]
-    assert len(warnings) == 1 and "transport opt-in" in warnings[0]
-    assert "TLS is in use" in warnings[0] and "db.example.test" in warnings[0]
-    assert "synth-" not in warnings[0] and "not encrypted" not in warnings[0]
+    (record,) = caplog.records
+    assert record.levelno == logging.INFO
+    assert record.getMessage() == (
+        "PostgreSQL transport opt-in for 'db.example.test'. TLS is in use."
+    )
 
 
 def test_opt_in_does_not_confuse_gssapi_encryption_with_plaintext(

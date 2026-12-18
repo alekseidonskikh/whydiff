@@ -153,6 +153,9 @@ an incomplete comparison and suggests a larger budget when nothing fits.
   In free-form errors, logs, tracebacks, row samples and diagnoses, it masks
   known passwords at token boundaries if they have at least eight characters
   before encoding. Short unlabelled passwords can appear in that text.
+  Progress logs keep dialect labels and URI schemes visible even if they match
+  a known password. This also applies to the PostgreSQL username and database
+  in the URI's authority and path.
   The CLI also masks known credentials of any length at token boundaries
   in string literals in displayed SQL and sends the original SQL to the
   database. Counts, names and diagnostic statistics keep their original
@@ -237,7 +240,8 @@ whydiff diff postgresql://whydiff@localhost:5433/whydiff public.orders \
 ```
 
 The exception uses the transport settings resolved by libpq, including any
-configured `verify-full`, and logs whether TLS is in use after connecting.
+configured `verify-full`. It logs TLS use at INFO (`-v`) and warns if the
+connection is unencrypted or encryption cannot be confirmed.
 The CLI warns if one of these flags is passed for a DuckDB connection.
 Compared with C1, a PostgreSQL TCP setup that relied on plaintext or a weaker
 TLS mode now needs a trusted CA and matching server name or an explicit

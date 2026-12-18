@@ -224,8 +224,14 @@ def test_cli_preserves_ca_path_and_adds_transport_hint(
     root, tls_port, _, _ = servers
     missing_ca = root / ".postgresql" / "root.crt"
     monkeypatch.setenv("PGPASSWORD", "postgres")
-    uri = "postgresql://localhost/?" + urlencode(
-        {"port": tls_port, "sslrootcert": str(missing_ca), "sslpassword": PASSWORD}
+    # Give libpq two attempts regardless of how localhost resolves.
+    uri = "postgresql://localhost,localhost/?" + urlencode(
+        {
+            "hostaddr": "127.0.0.1,127.0.0.1",
+            "port": tls_port,
+            "sslrootcert": str(missing_ca),
+            "sslpassword": PASSWORD,
+        }
     )
     args = ["diff", uri, "t", uri, "t", "-k", "id", "-vv"]
 
@@ -235,6 +241,37 @@ def test_cli_preserves_ca_path_and_adds_transport_hint(
     assert err.count("whydiff requires verified TLS by default") == 1
     assert "--allow-insecure-source for a trusted local database" in err
     assert "--allow-insecure-target" not in err
+    advice = "change sslmode to disable server certificate verification"
+    annotated_advice = f"{advice} (requires an explicit whydiff transport opt-in)"
+    diagnostic, traceback = err.split("Traceback (most recent call last):", 1)
+    for section in (diagnostic, traceback):
+        assert section.count(advice) == section.count(annotated_advice) > 0
+    assert PASSWORD not in err
+
+
+def test_cli_logs_tls_and_preserves_connection_labels(
+    servers: tuple[Path, int, int, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, tls_port, _, _ = servers
+    monkeypatch.setenv("PGPASSWORD", "postgres")
+    query = urlencode({"sslrootcert": str(root / "trusted.crt")})
+    uri = f"postgres://{USER}:{PASSWORD}@localhost:{tls_port}/postgres?{query}"
+    table = "pg_catalog.pg_am"
+    args = [
+        "diff", uri, table, uri, table, "-k", "oid",
+        "--allow-insecure-source", "--allow-insecure-target",
+    ]  # fmt: skip
+
+    assert main(args) == 0
+    assert capsys.readouterr().err == ""
+    assert main([*args, "-v"]) == 0
+    err = capsys.readouterr().err
+    assert "INFO  PostgreSQL transport opt-in for 'localhost'. TLS is in use." in err
+    logged_uri = f"postgres://{USER}:***@localhost:{tls_port}/postgres?{query}"
+    assert f"connected to {logged_uri} (postgres)" in err
+    assert f"diff postgres:{table} -> postgres:{table}, key oid" in err
     assert PASSWORD not in err
 
 
