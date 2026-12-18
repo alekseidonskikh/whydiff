@@ -59,6 +59,12 @@ of a repeated load. These findings are hypotheses, not proof of the cause.
 
 ## Try it
 
+From a checkout, run `make setup` and `make demo-duckdb` to compare two tables
+in a temporary DuckDB file without Docker. Run `make up` and `make demo-cross-db`
+to compare the first six orders in the local PostgreSQL demo with DuckDB. Both
+show one removed row, one added row, and a three-hour timestamp shift in two
+rows. Pass `ARGS=-v` for progress on stderr or `ARGS=--json` for a JSON report.
+
 Requires Python 3.11 or newer. There is no release yet, so install from git:
 
 ```bash
@@ -417,6 +423,8 @@ make test       # all tests, including Postgres
 make test-fast  # without PostgreSQL tests
 make demo       # diff the demo tables orders and orders_v2
 make demo-api   # same diff through the Python API
+make demo-duckdb    # small DuckDB-only diff in a temporary file
+make demo-cross-db  # small PostgreSQL-to-DuckDB diff (needs make up)
 make lint       # Ruff lint and format checks, mypy
 make            # list all targets
 ```
