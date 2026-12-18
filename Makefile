@@ -8,10 +8,10 @@ WHYDIFF_PG_URI ?= postgresql://whydiff:whydiff@localhost:$(WHYDIFF_PG_PORT)/whyd
 WHYDIFF_TEST_PG_URI ?= postgresql://whydiff:whydiff@localhost:$(WHYDIFF_PG_PORT)/whydiff_test
 
 .DEFAULT_GOAL := help
-.PHONY: help setup up down reset logs psql test test-fast lint fmt demo demo-api
+.PHONY: help setup up down reset logs psql test test-fast lint fmt demo demo-api demo-duckdb demo-cross-db
 
 help: ## show this help
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  make %-10s %s\n", $$1, $$2}'
+	@awk -F ':.*## ' '/^[a-z-]+:.*## / {printf "  make %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 setup: ## create .venv with all dev dependencies, and .env if missing
 	uv sync --group dev
@@ -54,3 +54,9 @@ demo: ## diff the demo tables; pass flags with ARGS, e.g. make demo ARGS=-v
 
 demo-api: ## the same diff from Python (examples/demo.py), with logging
 	-uv run python examples/demo.py --allow-insecure-transport $(ARGS)
+
+demo-duckdb: ## compare two tables in a temporary DuckDB database
+	@uv run python examples/demo_duckdb.py duckdb $(ARGS)
+
+demo-cross-db: ## compare the local PostgreSQL demo with DuckDB (needs make up)
+	@uv run python examples/demo_duckdb.py postgres $(ARGS)
