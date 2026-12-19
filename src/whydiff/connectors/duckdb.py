@@ -1,18 +1,44 @@
 from __future__ import annotations
 
 from collections.abc import Generator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from shutil import rmtree
 from tempfile import mkdtemp
 from threading import Lock
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
+from weakref import finalize
 
 from whydiff.connectors.base import Connector
 from whydiff.dialects.duckdb import DuckDBDialect
 from whydiff.log import get_logger
+from whydiff.security.redact import redact_error
 
 log = get_logger("connect")
+
+
+def _remove_spill(spill: Path) -> bool:
+    try:
+        rmtree(spill)
+    except OSError as error:
+        if isinstance(error, FileNotFoundError) and error.filename == str(spill):
+            return True
+        log.warning(
+            "Could not remove the private DuckDB spill directory (%s).",
+            redact_error(str(error)),
+        )
+        return False
+    return True
+
+
+def _finalize_connection(connection: Any, spill: Path) -> None:
+    try:
+        connection.close()
+    except Exception as error:
+        log.warning("Could not close the managed DuckDB connection (%s).", redact_error(str(error)))
+    else:
+        _remove_spill(spill)
 
 
 class DuckDBConnector:
@@ -74,6 +100,8 @@ class DuckDBConnector:
                 ) from error
             raise
         self._temp_directory = spill
+        # Hold the raw handle, not the wrapper, so GC can close it before removing its spill.
+        self._finalizer = finalize(self, _finalize_connection, self._conn, spill)
         try:
             self._set_up(duckdb.Error, spill, Path(path) if read_only else None)
         except BaseException as error:
@@ -99,21 +127,13 @@ class DuckDBConnector:
                 "Managed DuckDB could not open a private database instance. "
                 "Reuse one connector or close the existing connections to this file."
             )
-        # Try the bundled or installed ICU first. Some DuckDB versions still
-        # try to write to the extension directory on INSTALL with bundled ICU.
-        try:
-            try:
-                self._conn.execute("load icu")
-            except duckdb_error:
-                self._conn.execute("install icu")
-                self._conn.execute("load icu")
-        except duckdb_error as exc:
-            # a timestamptz column then fails with this reason instead of a missing function
-            self.dialect.icu_error = str(exc)
+        icu_error = self._load_icu(duckdb_error)
+        if icu_error is not None:
+            self.dialect.icu_error = icu_error
             log.warning(
                 "could not load the DuckDB icu extension (%s); columns with a time zone "
                 "cannot be compared",
-                exc,
+                redact_error(icu_error),
             )
         else:
             # timestamptz is converted to UTC explicitly, but a type compared as
@@ -149,8 +169,29 @@ class DuckDBConnector:
             if {Path(value) for value in self._setting(name)} - allowed[name]:
                 raise RuntimeError("Managed DuckDB has unexpected external access exceptions.")
 
+    def _load_icu(self, duckdb_error: type[Exception]) -> str | None:
+        # Some DuckDB versions try to write to the extension directory on INSTALL with bundled ICU.
+        try:
+            self._conn.execute("load icu")
+        except duckdb_error as initial_error:
+            stage = "installation"
+            try:
+                self._conn.execute("install icu")
+                stage = "load after installation"
+                self._conn.execute("load icu")
+            except duckdb_error as retry_error:
+                return (
+                    f"Initial ICU load failed ({initial_error}). "
+                    f"ICU {stage} failed ({retry_error})."
+                )
+        return None
+
     @contextmanager
-    def _comparison(self) -> Generator[None, None, None]:
+    def comparison(self, peer: Connector) -> Generator[None, None, None]:
+        if self is not peer and isinstance(peer, DuckDBConnector) and self._conn is peer._conn:
+            raise ValueError(
+                "Use one DuckDBConnector for both sides of the same DuckDB connection."
+            )
         if not self._managed:
             yield
             return
@@ -210,6 +251,17 @@ class DuckDBConnector:
         """Stop the query running on this connection, from another thread."""
         self._conn.interrupt()
 
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
     def close(self) -> None:
         if not self._managed:
             return
@@ -224,23 +276,6 @@ class DuckDBConnector:
         if not self._closed:
             self._conn.close()
             self._closed = True
-        if self._temp_directory is not None:
-            rmtree(self._temp_directory)
+        if self._temp_directory is not None and _remove_spill(self._temp_directory):
             self._temp_directory = None
-
-
-@contextmanager
-def comparison_scope(source: Connector, target: Connector) -> Generator[None, None, None]:
-    if (
-        source is not target
-        and isinstance(source, DuckDBConnector)
-        and isinstance(target, DuckDBConnector)
-        and source._conn is target._conn
-    ):
-        raise ValueError("Use one DuckDBConnector for both sides of the same DuckDB connection.")
-    with ExitStack() as stack:
-        if isinstance(source, DuckDBConnector):
-            stack.enter_context(source._comparison())
-        if source is not target and isinstance(target, DuckDBConnector):
-            stack.enter_context(target._comparison())
-        yield
+            self._finalizer.detach()

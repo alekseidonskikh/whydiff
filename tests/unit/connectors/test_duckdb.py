@@ -11,7 +11,8 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from whydiff.connectors.duckdb import DuckDBConnector, comparison_scope
+from whydiff.connectors.base import comparison_scope
+from whydiff.connectors.duckdb import DuckDBConnector
 from whydiff.engine import diff
 from whydiff.model import TableRef
 
@@ -116,7 +117,13 @@ def test_managed_setup_fails_closed_and_keeps_icu_optional(
             assert settings["enable_external_access"] is False
             assert settings["lock_configuration"] is True
             assert ("could not load the DuckDB icu extension" in caplog.text) == (problem == "icu")
-            assert conn.dialect.icu_error == ("synthetic ICU failure" if problem == "icu" else None)
+            if problem == "icu":
+                assert conn.dialect.icu_error == (
+                    "Initial ICU load failed (synthetic ICU failure). "
+                    "ICU load after installation failed (synthetic ICU failure)."
+                )
+            else:
+                assert conn.dialect.icu_error is None
     statements = [args[0] for args, _ in raw.execute.call_args_list]
     if problem in {"locked", "missing-setting"}:
         assert all(sql.startswith("select current_setting") for sql in statements)
@@ -138,6 +145,25 @@ def test_managed_setup_fails_closed_and_keeps_icu_optional(
 def managed_driver(driver: Mock, monkeypatch: pytest.MonkeyPatch) -> Mock:
     monkeypatch.setattr(DuckDBConnector, "_set_up", Mock())
     return driver
+
+
+def test_duckdb_context_manager_warns_and_can_retry_spill_removal(
+    managed_driver: Mock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    raw = managed_driver.return_value
+    with closing(DuckDBConnector()) as conn:
+        spill = Path(managed_driver.call_args.kwargs["config"]["temp_directory"])
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "whydiff.connectors.duckdb.rmtree", Mock(side_effect=PermissionError("synthetic"))
+            )
+            with conn as entered:
+                assert entered is conn
+            assert "Could not remove the private DuckDB spill directory" in caplog.text
+            assert spill.is_dir()
+            raw.close.assert_called_once_with()
+    assert not spill.exists()
+    raw.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize("error_type", [ValueError, KeyboardInterrupt])

@@ -10,7 +10,8 @@ from typing import Any
 import pytest
 
 from whydiff import connect, diff_tables
-from whydiff.connectors.duckdb import DuckDBConnector, comparison_scope
+from whydiff.connectors.base import comparison_scope
+from whydiff.connectors.duckdb import DuckDBConnector
 from whydiff.engine.side import _Side
 from whydiff.report.models import Status
 

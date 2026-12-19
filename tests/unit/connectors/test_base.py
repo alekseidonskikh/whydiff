@@ -1,13 +1,38 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Generator
+from contextlib import contextmanager
 from unittest.mock import Mock
 
 import pytest
 
-from whydiff.connectors.base import get_columns, resolve_table, run_query
+from whydiff.connectors.base import (
+    Connector,
+    comparison_scope,
+    get_columns,
+    resolve_table,
+    run_query,
+)
 from whydiff.dialects.postgres import PostgresDialect
 from whydiff.model import Column, TableRef, TypeFamily
+
+
+def test_comparison_scope_uses_only_explicit_hooks() -> None:
+    source = Mock()
+    events: list[object] = []
+
+    class ScopedConnector(Mock):
+        @contextmanager
+        def comparison(self, peer: Connector) -> Generator[None, None, None]:
+            events.append(peer)
+            yield
+            events.append("closed")
+
+    with comparison_scope(source, ScopedConnector()):
+        assert events == [source]
+    assert events == [source, "closed"]
+    assert source.mock_calls == []
 
 
 def test_query_failure_is_logged_and_reraised(caplog: pytest.LogCaptureFixture) -> None:
