@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import gc
 import os
 import stat
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
+from weakref import ref
 
 import pytest
 
@@ -70,6 +72,8 @@ def test_duckdb_stays_locked_after_icu_load_failure(
             if sql == "load icu":
                 # Exercise a driver IO error without changing the installed ICU.
                 sql = f"load '{absent}'"
+            if sql == "install icu":
+                raise duckdb.IOException("synthetic offline ICU installation")
             return raw.execute(sql, *args)
 
         return Mock(wraps=raw, execute=Mock(side_effect=execute))
@@ -78,6 +82,7 @@ def test_duckdb_stays_locked_after_icu_load_failure(
     with closing(DuckDBConnector()) as conn:
         assert conn.dialect.icu_error is not None
         assert "absent.duckdb_extension" in conn.dialect.icu_error
+        assert "synthetic offline ICU installation" in conn.dialect.icu_error
         assert conn.execute("select 1") == [(1,)]
         assert conn.execute(
             "select current_setting('enable_external_access'), "
@@ -85,6 +90,19 @@ def test_duckdb_stays_locked_after_icu_load_failure(
         ) == [(False, True)]
         with pytest.raises(duckdb.Error, match="locked"):
             conn.execute("set enable_external_access = true")
+
+
+@pytest.mark.duckdb
+def test_duckdb_releases_spill_when_a_managed_connector_is_discarded() -> None:
+    pytest.importorskip("duckdb")
+    conn = DuckDBConnector()
+    spill = Path(conn.execute("select current_setting('temp_directory')")[0][0])
+    assert spill.is_dir()
+    connector_ref = ref(conn)
+    del conn
+    gc.collect()
+    assert connector_ref() is None
+    assert not spill.exists()
 
 
 @pytest.mark.duckdb

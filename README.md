@@ -192,7 +192,8 @@ an incomplete comparison and suggests a larger budget when nothing fits.
 `connect("duckdb://...")` and `DuckDBConnector(path)` open and own a connection.
 Use an existing local DuckDB file, opened read-only, or `:memory:` for a private
 writable database. whydiff checks the file format before the driver can load a
-storage extension. Close the connector when finished. Reuse one
+storage extension. CSV and Parquet require a separate source mode. Use
+`with DuckDBConnector(path) as conn:` or call `close()` when finished. Reuse one
 connector to compare tables in the same database. A second managed connection
 to the same open file can be rejected because DuckDB shares instance settings.
 Keep the managed instance exclusive to whydiff and close any caller-created
@@ -210,21 +211,24 @@ when using managed snapshots.
 During setup whydiff loads ICU, installing it if needed, then disables external
 access and locks configuration. Installing ICU may need network access.
 When ICU loads, the session uses UTC. If ICU is unavailable, comparisons of
-time-zone-aware timestamps fail with the reason. DuckDB can spill to a private
-temporary directory that whydiff creates and removes after closing the managed
-connection. DuckDB can still allow SQL access to that directory and the
-database's own files. Arbitrary external files and URLs are outside those
-exceptions. Use trusted database files and filters. These settings are not a
-sandbox for arbitrary SQL, extensions, UDFs or other connections in the process.
-When sharing an instance under your application's control, use borrowed mode.
+time-zone-aware timestamps fail with the load and fallback diagnostics.
+DuckDB can spill to a private temporary directory that whydiff creates and
+removes after closing the managed connection. If a managed connector is left
+open, it also attempts cleanup when Python collects it. A connection close
+failure produces a warning in the CLI and the completed diff is still printed.
+DuckDB can still allow SQL access to the spill directory and the database's own
+files. Arbitrary external files and URLs are outside those exceptions. Use
+trusted database files and filters. These settings are not a sandbox for
+arbitrary SQL, extensions, UDFs or other connections in the process. When
+sharing an instance under your application's control, use borrowed mode.
 
 To migrate code that already opens its own DuckDB connection, pass
 `trusted_connection=True` explicitly. The caller manages settings, the snapshot
 and closing the raw connection. The wrapper's `close()` leaves the raw handle
-open, and `snapshot` applies only to managed connectors. Query errors and
-interrupts can affect a borrowed transaction according to DuckDB's rules. Keep
-the borrowed connection exclusive to the comparison while it runs, and use one
-wrapper when both sides use that connection.
+open, and `snapshot` applies only to managed connectors. The caller also
+keeps the borrowed connection exclusive to the comparison while it runs. Query
+errors and interrupts can affect a borrowed transaction according to DuckDB's
+rules. Use one wrapper when both sides use the same connection.
 
 ```python
 from contextlib import closing
@@ -236,7 +240,7 @@ from whydiff.connectors.duckdb import DuckDBConnector
 with closing(duckdb.connect("comparison.duckdb", read_only=True)) as raw:
     raw.execute("BEGIN TRANSACTION")
     try:
-        with closing(DuckDBConnector(connection=raw, trusted_connection=True)) as conn:
+        with DuckDBConnector(connection=raw, trusted_connection=True) as conn:
             result = diff_tables(conn, "orders", conn, "orders_v2", ["id"])
     finally:
         raw.execute("ROLLBACK")

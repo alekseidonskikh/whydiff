@@ -22,8 +22,7 @@ from collections.abc import Sequence
 from functools import partial
 
 from whydiff import defaults
-from whydiff.connectors.base import Connector, get_columns, resolve_table
-from whydiff.connectors.duckdb import comparison_scope
+from whydiff.connectors.base import Connector, comparison_scope, get_columns, resolve_table
 from whydiff.constants import MAX_BUCKETS
 from whydiff.diagnose import diagnose
 from whydiff.dialects.base import check_filter

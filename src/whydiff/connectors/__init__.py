@@ -22,10 +22,14 @@ def connect(
     snapshot: bool = True,
     allow_insecure_transport: bool = False,
 ) -> Connector:
-    """Open a read-only connection.
+    """Open a managed connection to a database URI.
 
-    ``snapshot`` applies to every supported database. ``statement_timeout``
-    (seconds) and ``allow_insecure_transport`` apply to Postgres and Greenplum.
+    Managed connections are read-only except for private in-memory DuckDB.
+    ``snapshot`` controls the snapshot for connections opened here. To borrow
+    an existing DuckDB connection with a caller-owned transaction, use
+    ``DuckDBConnector(connection=..., trusted_connection=True)``.
+    ``statement_timeout`` (seconds) and ``allow_insecure_transport`` apply to
+    Postgres and Greenplum.
     """
     scheme, sep, rest = uri.partition("://")
     if not sep:

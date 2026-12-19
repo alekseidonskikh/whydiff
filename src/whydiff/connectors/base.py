@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Sequence
-from typing import Any, Protocol
+from collections.abc import Generator, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from inspect import getattr_static
+from typing import Any, Protocol, runtime_checkable
 
 from whydiff.dialects.base import Dialect
 from whydiff.log import get_logger, shorten_sql
@@ -21,6 +23,27 @@ class Connector(Protocol):
     def execute(self, sql: str) -> Sequence[Sequence[Any]]: ...
 
     def close(self) -> None: ...
+
+
+@runtime_checkable
+class _ComparisonConnector(Protocol):
+    def comparison(self, peer: Connector) -> AbstractContextManager[None]: ...
+
+
+@contextmanager
+def comparison_scope(source: Connector, target: Connector) -> Generator[None, None, None]:
+    """Enter the optional comparison scope once for each connector."""
+    pairs = [(source, target)]
+    if source is not target:
+        pairs.append((target, source))
+    with ExitStack() as stack:
+        for connector, peer in pairs:
+            # Dynamic attributes, including those on mocks, do not opt in.
+            if getattr_static(connector, "comparison", None) is not None and isinstance(
+                connector, _ComparisonConnector
+            ):
+                stack.enter_context(connector.comparison(peer))
+        yield
 
 
 def run_query(conn: Connector, sql: str, label: str) -> Sequence[Sequence[Any]]:

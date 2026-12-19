@@ -272,6 +272,13 @@ def _open_connection(
         ) from None
 
 
+def _close_connection(connection: Connector) -> None:
+    try:
+        connection.close()
+    except Exception as exc:
+        log.warning("Could not close the database connection (%s).", redact_error(str(exc)))
+
+
 def _run(args: argparse.Namespace) -> int:
     configure_logging(_verbosity(args))
     try:
@@ -309,7 +316,7 @@ def _run(args: argparse.Namespace) -> int:
                 args.source, "source", allow_insecure_transport=source_insecure, **options
             )
             strict_connection_side = None
-            stack.callback(source.close)
+            stack.callback(_close_connection, source)
             target = source
             if (args.target, target_insecure) != (args.source, source_insecure):
                 if target_scheme in POSTGRES_SCHEMES and not target_insecure:
@@ -318,7 +325,7 @@ def _run(args: argparse.Namespace) -> int:
                     args.target, "target", allow_insecure_transport=target_insecure, **options
                 )
                 strict_connection_side = None
-                stack.callback(target.close)
+                stack.callback(_close_connection, target)
             result = diff_tables(
                 source,
                 args.source_table,
