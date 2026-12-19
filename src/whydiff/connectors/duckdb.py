@@ -46,16 +46,18 @@ def _finalize_connection(connection: Any, spill: Path, *, value_free: bool) -> N
         failure = Event.SPILL_FAILED
         _remove_spill(spill, value_free=value_free)
     except BaseException as error:
-        if value_free:
-            # weakref would report an unhandled exception, including one raised while logging.
-            with suppress(BaseException):
+        # A weakref callback cannot propagate a cleanup failure, even if logging also fails.
+        with suppress(BaseException):
+            if (
+                not value_free
+                and failure is Event.DUCKDB_CLOSE_FAILED
+                and isinstance(error, Exception)
+            ):
+                log.warning(
+                    "Could not close the managed DuckDB connection (%s).", redact_error(str(error))
+                )
+            else:
                 log_event(log, WARNING, failure)
-        elif failure is Event.DUCKDB_CLOSE_FAILED and isinstance(error, Exception):
-            log.warning(
-                "Could not close the managed DuckDB connection (%s).", redact_error(str(error))
-            )
-        else:
-            raise
 
 
 class DuckDBConnector:
