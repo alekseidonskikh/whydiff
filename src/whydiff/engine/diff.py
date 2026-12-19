@@ -23,6 +23,7 @@ from functools import partial
 from logging import INFO, WARNING
 
 from whydiff import defaults
+from whydiff._validation import InvalidInput
 from whydiff.connectors.base import Connector, comparison_scope, get_columns, resolve_table
 from whydiff.constants import MAX_BUCKETS
 from whydiff.diagnose import diagnose
@@ -41,6 +42,17 @@ from whydiff.report.redacted import project_diagnosis
 from whydiff.security.output import redacting
 
 log = get_logger("engine")
+
+
+def _table_ref(table: str | TableRef, side: str) -> TableRef:
+    if not isinstance(table, str):
+        return table
+    try:
+        return TableRef.parse(table)
+    except ValueError as exc:
+        raise InvalidInput(
+            str(exc), summary=f"invalid {side} table name; expected table or schema.table"
+        ) from None
 
 
 def diff_tables(
@@ -75,25 +87,34 @@ def diff_tables(
     """
     started = time.perf_counter()
     rules = rules or NormalizationRules()
-    src_ref = TableRef.parse(source_table) if isinstance(source_table, str) else source_table
-    tgt_ref = TableRef.parse(target_table) if isinstance(target_table, str) else target_table
+    src_ref = _table_ref(source_table, "source")
+    tgt_ref = _table_ref(target_table, "target")
     tgt_where = target_where if target_where is not None else where
-    for text in (where, target_where):
+    for flag, text in (("--where", where), ("--target-where", target_where)):
         if text:
-            check_filter(text)
+            try:
+                check_filter(text)
+            except ValueError as exc:
+                raise InvalidInput(str(exc), summary=f"invalid SQL filter ({flag})") from None
     if not key:
-        raise ValueError("At least one key column is required")
+        raise InvalidInput(
+            "At least one key column is required", summary="--key requires at least one column"
+        )
     if bisection_factor < 2:
-        raise ValueError("bisection_factor must be at least 2")
-    for name, value, least in (
-        ("bucket_size", bucket_size, 1),
-        ("leaf_size", leaf_size, 1),
-        ("max_rows", max_rows, 1),
-        ("max_bisection_levels", max_bisection_levels, 0),
-        ("sample_limit", sample_limit, 0),
+        raise InvalidInput(
+            "bisection_factor must be at least 2", summary="bisection factor must be at least 2"
+        )
+    for name, flag, value, least in (
+        ("bucket_size", "--bucket-size", bucket_size, 1),
+        ("leaf_size", "--leaf-size", leaf_size, 1),
+        ("max_rows", "--max-rows", max_rows, 1),
+        ("max_bisection_levels", "bisection level limit", max_bisection_levels, 0),
+        ("sample_limit", "--samples", sample_limit, 0),
     ):
         if value < least:
-            raise ValueError(f"{name} must be at least {least}")
+            raise InvalidInput(
+                f"{name} must be at least {least}", summary=f"{flag} must be at least {least}"
+            )
     parallel = source is not target
     conns = (source, target)
     with comparison_scope(source, target):

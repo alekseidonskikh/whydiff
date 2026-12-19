@@ -4,6 +4,7 @@ import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from gc import collect
 from pathlib import Path
 from shutil import rmtree
 from threading import Event
@@ -380,3 +381,69 @@ def test_deferred_duckdb_finalizer_keeps_redaction(
         raw.close.side_effect = None
         raw.close()
         rmtree(spill)
+
+
+@pytest.mark.parametrize(
+    ("stage", "error", "warning"),
+    [
+        ("close", KeyboardInterrupt, "Could not close the managed DuckDB connection."),
+        ("close", SystemExit, "Could not close the managed DuckDB connection."),
+        ("spill", RuntimeError, "Could not remove the private DuckDB spill directory."),
+        ("spill", SystemExit, "Could not remove the private DuckDB spill directory."),
+        ("warning", KeyboardInterrupt, ""),
+    ],
+)
+def test_deferred_finalizer_does_not_report_unraisable_errors(
+    stage: str,
+    error: type[BaseException],
+    warning: str,
+    managed_driver: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from whydiff.connectors import duckdb as managed
+    from whydiff.log import configure_logging
+    from whydiff.security.output import value_free_output
+
+    with value_free_output():
+        conn = DuckDBConnector()
+    spill = Path(managed_driver.call_args.kwargs["config"]["temp_directory"])
+    raw = managed_driver.return_value
+    unraisable = Mock()
+    monkeypatch.setattr(sys, "unraisablehook", unraisable)
+    if stage == "spill":
+        monkeypatch.setattr(managed, "rmtree", Mock(side_effect=error("c4_finalizer_secret")))
+    elif stage == "warning":
+        raw.close.side_effect = OSError("c4_finalizer_secret")
+        monkeypatch.setattr(managed, "log_event", Mock(side_effect=error("c4_finalizer_secret")))
+    else:
+        raw.close.side_effect = error("c4_finalizer_secret")
+    configure_logging()
+    try:
+        del conn
+        collect()
+        raw.close.assert_called_once_with()
+        unraisable.assert_not_called()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        if warning:
+            assert f"WARNING {warning}" in captured.err
+        else:
+            assert captured.err == ""
+        assert "c4_finalizer_secret" not in captured.err and "Traceback" not in captured.err
+    finally:
+        raw.close.side_effect = None
+        raw.close()
+        rmtree(spill)
+
+
+def test_redacted_explicit_close_still_propagates_interrupt(managed_driver: Mock) -> None:
+    from whydiff.security.output import value_free_output
+
+    raw = managed_driver.return_value
+    with value_free_output(), closing(DuckDBConnector()) as conn:
+        interrupt = KeyboardInterrupt("synthetic interrupt")
+        raw.close.side_effect = [interrupt, None]
+        with pytest.raises(KeyboardInterrupt) as caught:
+            conn.close()
+        assert caught.value is interrupt

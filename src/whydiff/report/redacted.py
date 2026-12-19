@@ -36,15 +36,26 @@ def table_label(value: str) -> str:
     if metadata(value) == HIDDEN:
         return f"{name}:{HIDDEN}"
     safe_identifier = metadata(identifier)
-    # A qualified name can contain a credential in either component.
+    # Mask the whole identifier before splitting, so dots inside credentials stay protected.
     if safe_identifier != HIDDEN and "." in identifier:
-        safe_identifier = ".".join(metadata(part) for part in identifier.split("."))
+        hidden_parts = [metadata(part) == HIDDEN for part in identifier.split(".")]
+        if any(hidden_parts):
+            safe_parts = safe_identifier.split(".")
+            # C1 can remove dots. Hide the identifier if its components no longer align.
+            safe_identifier = (
+                ".".join(
+                    HIDDEN if hide else part
+                    for hide, part in zip(hidden_parts, safe_parts, strict=True)
+                )
+                if len(hidden_parts) == len(safe_parts)
+                else HIDDEN
+            )
     return f"{name}:{safe_identifier}"
 
 
 def _safe_type(value: str) -> str:
     label = value.lower()
-    return label if label in _TYPES else "other"
+    return label if label in _TYPES else HIDDEN
 
 
 def project_diagnosis(finding: Diagnosis, column_names: Collection[str]) -> Diagnosis:
@@ -95,7 +106,7 @@ def project_report(result: DiffResult) -> DiffResult:
                     source_type=_safe_type(mismatch.source_type),
                     target_type=_safe_type(mismatch.target_type),
                     compared_as=(
-                        mismatch.compared_as if mismatch.compared_as in _COMPARED_AS else "other"
+                        mismatch.compared_as if mismatch.compared_as in _COMPARED_AS else HIDDEN
                     ),
                 )
                 for mismatch in schema.type_mismatches

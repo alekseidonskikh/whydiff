@@ -4,6 +4,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from whydiff.security.redact import redact, redact_error
 from whydiff.security.redact_config import KNOWN
 
 _OUTPUT_REDACTED = ContextVar("whydiff_output_redacted", default=False)
@@ -53,9 +54,10 @@ def redacting() -> bool:
     return _OUTPUT_REDACTED.get()
 
 
-def metadata(text: str) -> str:
-    """Keep identifiers, masking exact credential matches and escaping controls."""
+def metadata(text: str, *, strict: bool = False) -> str:
+    """Apply C1 masking and hide exact credential matches of any length."""
     known = KNOWN.get()
     if known is not None and text in known.values:
         return HIDDEN
-    return "".join(char if char.isprintable() else repr(char)[1:-1] for char in text)
+    safe = redact_error(text) if strict else redact(text)
+    return "".join(char if char.isprintable() else repr(char)[1:-1] for char in safe)
