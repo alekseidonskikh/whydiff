@@ -16,10 +16,14 @@ from __future__ import annotations
 
 import logging
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from copy import copy
-from typing import TextIO
+from typing import ClassVar, TextIO
 
 from whydiff.constants import LOGGER_NAME, SQL_LOG_LIMIT
+from whydiff.log_events import Event
+from whydiff.security.output import metadata, redacting
 from whydiff.security.redact import redact as redact
 from whydiff.security.redact import redact_error, redact_report_filter
 
@@ -67,6 +71,67 @@ class _SafeFormatter(logging.Formatter):
         return printable(super().format(record))
 
 
+def log_event(logger: logging.Logger, level: int, event: Event, *fields: object) -> None:
+    if not logger.isEnabledFor(level):
+        return
+    if redacting():
+        logger.log(level, "", extra={"whydiff_event": (event, fields)})
+    else:
+        logger.log(level, event.value[0].format(*fields))
+
+
+class _RedactedHandler(logging.StreamHandler[TextIO]):
+    _LEVELS: ClassVar[dict[int, str]] = {
+        logging.DEBUG: "DEBUG",
+        logging.INFO: "INFO",
+        logging.WARNING: "WARNING",
+        logging.ERROR: "ERROR",
+        logging.CRITICAL: "CRITICAL",
+    }
+
+    def emit(self, record: logging.LogRecord) -> None:
+        payload = getattr(record, "whydiff_event", None)
+        if type(payload) is not tuple or len(payload) != 2:
+            return
+        event, fields = payload
+        if not isinstance(event, Event) or type(fields) is not tuple:
+            return
+        template, *schema = event.value
+        if len(schema) != len(fields):
+            return
+        safe: list[object] = []
+        for field, rule in zip(fields, schema, strict=True):
+            if isinstance(rule, frozenset):
+                if type(field) is not str or field not in rule:
+                    return
+            elif type(field) is not rule:
+                return
+            safe.append(metadata(field) if rule is str else field)
+        clean = copy(record)
+        clean.levelname = self._LEVELS.get(clean.levelno, "LOG")
+        clean.msg = template.format(*safe)
+        clean.args = ()
+        clean.exc_info = clean.exc_text = clean.stack_info = None
+        super().emit(clean)
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        # The default diagnostic can print the record and caller stack to stderr.
+        pass
+
+
+@contextmanager
+def scoped_redacted_logging() -> Generator[None]:
+    logger = get_logger()
+    handlers, level, propagate = logger.handlers[:], logger.level, logger.propagate
+    try:
+        configure_logging()
+        yield
+    finally:
+        logger.handlers[:] = handlers
+        logger.setLevel(level)
+        logger.propagate = propagate
+
+
 def shorten_sql(sql: str, limit: int = SQL_LOG_LIMIT) -> str:
     sql = " ".join((redact_report_filter(redact(sql)) or "").split())
     if len(sql) <= limit:
@@ -85,9 +150,15 @@ def configure_logging(verbosity: int = 0, *, stream: TextIO | None = None) -> No
         if verbosity == 1
         else logging.DEBUG
     )
-    handler = logging.StreamHandler(stream or sys.stderr)
+    value_free = redacting()
+    handler = (
+        _RedactedHandler(stream or sys.stderr)
+        if value_free
+        else logging.StreamHandler(stream or sys.stderr)
+    )
+    formatter = logging.Formatter if value_free else _SafeFormatter
     handler.setFormatter(
-        _SafeFormatter("%(asctime)s.%(msecs)03d %(levelname)-5s %(message)s", "%H:%M:%S")
+        formatter("%(asctime)s.%(msecs)03d %(levelname)-5s %(message)s", "%H:%M:%S")
     )
     logger = get_logger()
     logger.handlers[:] = [handler]

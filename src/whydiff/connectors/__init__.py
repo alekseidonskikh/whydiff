@@ -6,8 +6,12 @@
 
 from __future__ import annotations
 
+from logging import INFO
+
 from whydiff.connectors.base import Connector, get_columns, resolve_table, run_query
-from whydiff.log import get_logger, redact
+from whydiff.log import get_logger, log_event, redact
+from whydiff.log_events import Event
+from whydiff.security.output import redacting
 from whydiff.security.redact import redact_connection_uri
 
 log = get_logger("connect")
@@ -54,12 +58,15 @@ def connect(
     else:
         supported = ", ".join(f"{s}://" for s in SUPPORTED_SCHEMES)
         raise ValueError(f"Unsupported database scheme {scheme!r}; supported: {supported}")
-    log.info(
-        "connected to %s (%s)",
-        redact_connection_uri(uri),
-        redact(str(conn.dialect.name), public_value=True),
-        extra={"credentials_redacted": True},
-    )
+    if redacting():
+        log_event(log, INFO, Event.CONNECTED, str(conn.dialect.name))
+    else:
+        log.info(
+            "connected to %s (%s)",
+            redact_connection_uri(uri),
+            redact(str(conn.dialect.name), public_value=True),
+            extra={"credentials_redacted": True},
+        )
     return conn
 
 

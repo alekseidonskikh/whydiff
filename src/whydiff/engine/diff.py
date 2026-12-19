@@ -20,6 +20,7 @@ import math
 import time
 from collections.abc import Sequence
 from functools import partial
+from logging import INFO, WARNING
 
 from whydiff import defaults
 from whydiff.connectors.base import Connector, comparison_scope, get_columns, resolve_table
@@ -31,10 +32,13 @@ from whydiff.engine.parallel import _both
 from whydiff.engine.rows import _compare_rows
 from whydiff.engine.schema import _diagnosis_family, _prepare_schema
 from whydiff.engine.side import _Side
-from whydiff.log import get_logger, redact
+from whydiff.log import get_logger, log_event, redact
+from whydiff.log_events import Event
 from whydiff.model import TableRef
 from whydiff.normalize.rules import NormalizationRules
 from whydiff.report.models import DiffResult, RowCounts, Status
+from whydiff.report.redacted import project_diagnosis
+from whydiff.security.output import redacting
 
 log = get_logger("engine")
 
@@ -99,16 +103,17 @@ def diff_tables(
             partial(resolve_table, target, tgt_ref, "target table"),
             conns,
         )
-        log.info(
-            "diff %s:%s -> %s:%s, key %s",
-            redact(str(source.dialect.name), public_value=True),
-            redact(str(src_ref)),
-            redact(str(target.dialect.name), public_value=True),
-            redact(str(tgt_ref)),
-            redact(", ".join(key)),
-            extra={"credentials_redacted": True},
-        )
-        log.debug("normalization: %s", rules.model_dump())
+        if not redacting():
+            log.info(
+                "diff %s:%s -> %s:%s, key %s",
+                redact(str(source.dialect.name), public_value=True),
+                redact(str(src_ref)),
+                redact(str(target.dialect.name), public_value=True),
+                redact(str(tgt_ref)),
+                redact(", ".join(key)),
+                extra={"credentials_redacted": True},
+            )
+            log.debug("normalization: %s", rules.model_dump())
 
         # 1. schema
         src_cols, tgt_cols = _both(
@@ -119,21 +124,24 @@ def diff_tables(
         )
         keys, values, schema = _prepare_schema(src_cols, tgt_cols, key, columns, exclude)
         compared = [*keys, *values]
-        log.info(
-            "schema: %d columns compared, %d only in source, %d only in target, %d type mismatches",
+        log_event(
+            log,
+            INFO,
+            Event.SCHEMA,
             len(compared),
             len(schema.only_in_source),
             len(schema.only_in_target),
             len(schema.type_mismatches),
         )
-        for m in schema.type_mismatches:
-            log.info(
-                "  %s: %s vs %s, compared as %s",
-                m.column,
-                m.source_type,
-                m.target_type,
-                m.compared_as,
-            )
+        if not redacting():
+            for m in schema.type_mismatches:
+                log.info(
+                    "  %s: %s vs %s, compared as %s",
+                    m.column,
+                    m.source_type,
+                    m.target_type,
+                    m.compared_as,
+                )
         src = _Side(
             "source",
             source,
@@ -156,7 +164,7 @@ def diff_tables(
         # 2. counts
         n_src, n_tgt = _both(parallel, src.count, tgt.count, conns)
         buckets = max(1, min(MAX_BUCKETS, math.ceil(max(n_src, n_tgt) / bucket_size)))
-        log.info("rows: %s in source, %s in target", f"{n_src:,}", f"{n_tgt:,}")
+        log_event(log, INFO, Event.ROW_COUNTS, n_src, n_tgt)
 
         duplicate_src: int | None = None
         duplicate_tgt: int | None = None
@@ -213,19 +221,34 @@ def diff_tables(
         ("target", result.duplicate_keys_target),
     ):
         if n:
-            log.warning("%s duplicate keys in inspected %s segments", f"{n:,}", label)
+            log_event(log, WARNING, Event.REPEATED_KEYS, n, label)
     for d in result.diagnoses:
-        log.info("diagnosis: %s%s", f"{d.column}: " if d.column else "", d.message)
+        if redacting():
+            safe = project_diagnosis(d, schema.compared_columns)
+            log_event(
+                log,
+                INFO,
+                Event.DIAGNOSIS,
+                safe.kind,
+                safe.column or "",
+                safe.rows,
+                safe.of_rows,
+                safe.scope,
+            )
+        else:
+            log.info("diagnosis: %s%s", f"{d.column}: " if d.column else "", d.message)
     if truncated and not stats.inspected:
-        log.info("%s: no rows inspected in %.2fs", result.status.value, result.elapsed_seconds)
+        log_event(log, INFO, Event.NO_INSPECTION, result.status.value, result.elapsed_seconds)
     else:
-        log.info(
-            "%s: %s removed, %s added, %s changed, %s duplicated%s in %.2fs",
+        log_event(
+            log,
+            INFO,
+            Event.SUMMARY,
             result.status.value,
-            f"{result.removed:,}",
-            f"{result.added:,}",
-            f"{result.changed:,}",
-            f"{result.duplicated:,}",
+            result.removed,
+            result.added,
+            result.changed,
+            result.duplicated,
             " (inspected segments only)" if truncated else "",
             result.elapsed_seconds,
         )

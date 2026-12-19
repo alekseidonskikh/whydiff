@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import partial
+from logging import INFO, WARNING
 
 from whydiff import defaults
 from whydiff.connectors.base import Connector
@@ -10,10 +11,12 @@ from whydiff.constants import HASH_SPACE
 from whydiff.engine.parallel import _both
 from whydiff.engine.segments import _differing, _Segment, _select_segments
 from whydiff.engine.side import _Side
-from whydiff.log import get_logger
+from whydiff.log import get_logger, log_event
+from whydiff.log_events import Event
 from whydiff.model import Row
 from whydiff.normalize.rules import NormalizationRules
 from whydiff.report.models import BucketStats
+from whydiff.security.output import redacting
 
 log = get_logger("engine")
 
@@ -43,12 +46,7 @@ def _hash_diff(
             conns,
         ),
     )
-    log.info(
-        "pass 1: %s of %s buckets differ (%s rows)",
-        f"{len(first):,}",
-        f"{buckets:,}",
-        f"{sum(seg.size for seg in first):,}",
-    )
+    log_event(log, INFO, Event.PASS, len(first), buckets, sum(seg.size for seg in first))
 
     # bisection
     leaves: list[_Segment] = []
@@ -74,7 +72,10 @@ def _hash_diff(
         if stop:
             leaves.extend(large)
             if large or levels:
-                log.info("bisection stops: %s", stop)
+                if redacting():
+                    log_event(log, INFO, Event.BISECTION_STOPPED)
+                else:
+                    log.info("bisection stops: %s", stop)
             break
         parent = (modulus, [seg.id for seg in large])
         modulus *= bisection_factor
@@ -90,13 +91,15 @@ def _hash_diff(
         levels += 1
         children = len(large) * bisection_factor
         isolating = len(current) <= children * defaults.BISECTION_MAX_DIFFERING_SHARE
-        log.info(
-            "bisection level %d: %s segments split into %s, %s differ (%s rows)",
+        log_event(
+            log,
+            INFO,
+            Event.BISECTION,
             levels,
-            f"{len(large):,}",
-            f"{len(large) * bisection_factor:,}",
-            f"{len(current):,}",
-            f"{sum(seg.size for seg in current):,}",
+            len(large),
+            children,
+            len(current),
+            sum(seg.size for seg in current),
         )
 
     # download within the row budget
@@ -104,28 +107,16 @@ def _hash_diff(
     truncated = len(selected) < len(leaves)
     smallest = min((seg.size for seg in leaves), default=None)
     if truncated:
-        log.warning(
-            "row budget of %s rows reached: inspecting %s of %s differing segments",
-            f"{max_rows:,}",
-            f"{len(selected):,}",
-            f"{len(leaves):,}",
-        )
+        log_event(log, WARNING, Event.BUDGET, max_rows, len(selected), len(leaves))
         if not selected:
-            log.warning(
-                "no differing segments inspected; increase --max-rows to at least %s",
-                smallest,
-            )
+            log_event(log, WARNING, Event.NO_SEGMENTS, smallest)
         else:
-            log.warning("counts and diagnoses cover inspected segments only; may be biased")
+            log_event(log, WARNING, Event.BIASED)
     rows_src, rows_tgt = _both(
         parallel, lambda: src.rows(rules, selected), lambda: tgt.rows(rules, selected), conns
     )
     if selected:
-        log.info(
-            "fetched %s rows from %s segments",
-            f"{len(rows_src) + len(rows_tgt):,}",
-            f"{len(selected):,}",
-        )
+        log_event(log, INFO, Event.FETCHED, len(rows_src) + len(rows_tgt), len(selected))
 
     stats = BucketStats(
         total=buckets,

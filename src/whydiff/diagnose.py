@@ -32,13 +32,16 @@ from contextlib import suppress
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import partial
+from logging import DEBUG
 
 from whydiff import defaults
-from whydiff.log import get_logger
+from whydiff.log import get_logger, log_event
+from whydiff.log_events import Event
 from whydiff.model import TIMESTAMP_FAMILIES, TypeFamily
 from whydiff.model import Row as Row
 from whydiff.normalize.reference import round_sig, sci_digits
 from whydiff.report.models import Diagnosis
+from whydiff.security.output import redacting
 from whydiff.security.redact import redact_report_value
 
 log = get_logger("diagnose")
@@ -113,7 +116,10 @@ def _safe(what: str, find: Callable[[], list[Diagnosis]]) -> list[Diagnosis]:
     try:
         return find()
     except Exception:
-        log.debug("diagnosis skipped: %s", what, exc_info=True)
+        if redacting():
+            log_event(log, DEBUG, Event.DIAGNOSIS_SKIPPED)
+        else:
+            log.debug("diagnosis skipped: %s", what, exc_info=True)
         return []
 
 
@@ -127,7 +133,10 @@ def _try(check: Check, pairs: list[Pair], min_share: float) -> Diagnosis | None:
     try:
         outcome = check(pairs)
     except Exception:
-        log.debug("diagnosis skipped: %s", getattr(check, "__name__", check), exc_info=True)
+        if redacting():
+            log_event(log, DEBUG, Event.DIAGNOSIS_SKIPPED)
+        else:
+            log.debug("diagnosis skipped: %s", getattr(check, "__name__", check), exc_info=True)
         return None
     if outcome is None:
         return None
