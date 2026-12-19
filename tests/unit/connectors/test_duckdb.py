@@ -167,6 +167,34 @@ def test_duckdb_context_manager_warns_and_can_retry_spill_removal(
 
 
 @pytest.mark.parametrize("error_type", [ValueError, KeyboardInterrupt])
+def test_duckdb_context_manager_preserves_body_error_on_close_failure(
+    error_type: type[BaseException], managed_driver: Mock
+) -> None:
+    raw = managed_driver.return_value
+    raw.close.side_effect = [OSError("synthetic close error"), None]
+    body_error = error_type("synthetic body error")
+    with closing(DuckDBConnector()) as conn:
+        with pytest.raises(error_type) as caught, conn:
+            raise body_error
+        assert caught.value is body_error
+        assert body_error.__notes__ == [
+            "Closing the DuckDB connection also failed (OSError: synthetic close error)."
+        ]
+        raw.close.assert_called_once_with()
+
+
+def test_duckdb_context_manager_raises_close_error_after_success(managed_driver: Mock) -> None:
+    raw = managed_driver.return_value
+    close_error = OSError("synthetic close error")
+    raw.close.side_effect = [close_error, None]
+    with closing(DuckDBConnector()) as conn:
+        with pytest.raises(OSError) as caught, conn:
+            pass
+        assert caught.value is close_error
+        raw.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("error_type", [ValueError, KeyboardInterrupt])
 def test_duckdb_snapshot_begins_before_catalog_and_rolls_back_on_failure(
     error_type: type[BaseException], managed_driver: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

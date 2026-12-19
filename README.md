@@ -93,6 +93,9 @@ Names are resolved exactly first, then by unambiguous case-insensitive match.
 The report goes to stdout, logs and errors to stderr. `--json` writes a
 `DiffResult` as JSON. Use `-v` for progress, `-vv` for SQL and query timings,
 `-q` for errors only, or set `WHYDIFF_VERBOSITY` (-1, 0, 1 or 2).
+For all connectors, a connection close failure after a completed comparison
+produces a warning. The CLI still prints the report and returns the comparison's
+exit code.
 
 From Python:
 
@@ -198,6 +201,8 @@ connector to compare tables in the same database. A second managed connection
 to the same open file can be rejected because DuckDB shares instance settings.
 Keep the managed instance exclusive to whydiff and close any caller-created
 cursors before closing its connector.
+If the `with` block and closing the connector both raise, the original exception
+keeps propagating with the close failure attached as a note.
 
 By default, each `diff_tables()` call starts a transaction on each managed
 DuckDB connection before reading the catalog. All reads on that connection use
@@ -214,8 +219,7 @@ When ICU loads, the session uses UTC. If ICU is unavailable, comparisons of
 time-zone-aware timestamps fail with the load and fallback diagnostics.
 DuckDB can spill to a private temporary directory that whydiff creates and
 removes after closing the managed connection. If a managed connector is left
-open, it also attempts cleanup when Python collects it. A connection close
-failure produces a warning in the CLI and the completed diff is still printed.
+open, it also attempts cleanup when Python collects it.
 DuckDB can still allow SQL access to the spill directory and the database's own
 files. Arbitrary external files and URLs are outside those exceptions. Use
 trusted database files and filters. These settings are not a sandbox for

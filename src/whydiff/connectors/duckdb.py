@@ -260,7 +260,15 @@ class DuckDBConnector:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        self.close()
+        try:
+            self.close()
+        except BaseException as close_error:
+            if exc is None:
+                raise
+            exc.add_note(
+                f"Closing the DuckDB connection also failed "
+                f"({type(close_error).__name__}: {close_error})."
+            )
 
     def close(self) -> None:
         if not self._managed:

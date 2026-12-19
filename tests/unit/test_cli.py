@@ -26,9 +26,13 @@ def _result() -> DiffResult:
     )
 
 
+@pytest.mark.parametrize("scheme", ["duckdb", "postgresql"])
 @pytest.mark.parametrize("error_type", [OSError, RuntimeError])
 def test_cli_keeps_report_when_connection_close_fails(
-    error_type: type[Exception], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    scheme: str,
+    error_type: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     source, target = Mock(), Mock()
     target.close.side_effect = error_type("synthetic cleanup error")
@@ -37,7 +41,8 @@ def test_cli_keeps_report_when_connection_close_fails(
     monkeypatch.setattr(cli, "connect", Mock(side_effect=[source, target]))
     monkeypatch.setattr(cli, "diff_tables", Mock(return_value=result))
 
-    assert main(["diff", "duckdb:///a", "t", "duckdb:///b", "t", "-k", "id", "--json"]) == 1
+    args = ["diff", f"{scheme}:///a", "t", f"{scheme}:///b", "t", "-k", "id"]
+    assert main([*args, "--json"]) == 1
     captured = capsys.readouterr()
     assert DiffResult.model_validate_json(captured.out).status is Status.DIFFERENT
     assert "WARNING" in captured.err and "synthetic cleanup error" in captured.err
