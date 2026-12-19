@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from logging import INFO, WARNING
 from typing import TYPE_CHECKING, Any
 
 from whydiff.dialects.postgres import ICU_LOWER, PostgresDialect
-from whydiff.log import get_logger
+from whydiff.log import get_logger, log_event
+from whydiff.log_events import Event
+from whydiff.security.output import redacting
 from whydiff.security.redact import redaction_active, remember_credentials
 from whydiff.security.transport import PostgresDriverUnavailableError, postgres_conninfo
 
@@ -30,7 +33,12 @@ def _log_transport_opt_in(pgconn: PGconn, host: str) -> None:
     if pgconn.ssl_in_use:
         # libpq resolves sslmode from explicit options, service files and the environment.
         sslmode = next((opt.val for opt in pgconn.info if opt.keyword == b"sslmode"), None)
-        if sslmode == b"verify-full":
+        if redacting():
+            if sslmode == b"verify-full":
+                log_event(log, INFO, Event.TLS_VERIFIED)
+            else:
+                log_event(log, WARNING, Event.TLS_UNVERIFIED)
+        elif sslmode == b"verify-full":
             log.info(
                 "PostgreSQL transport opt-in for %r. TLS is in use with sslmode=verify-full.", host
             )
@@ -50,7 +58,15 @@ def _log_transport_opt_in(pgconn: PGconn, host: str) -> None:
         if gss_mode in (None, b"disable")
         else "TLS is not in use and the connection may be unencrypted"
     )
-    log.warning("PostgreSQL transport opt-in for %r. %s.", host, status)
+    if redacting():
+        event = (
+            Event.TRANSPORT_UNENCRYPTED
+            if gss_mode in (None, b"disable")
+            else Event.TRANSPORT_UNCERTAIN
+        )
+        log_event(log, WARNING, event)
+    else:
+        log.warning("PostgreSQL transport opt-in for %r. %s.", host, status)
 
 
 # Settings that change how Postgres prints values. The canonical forms avoid
@@ -125,7 +141,12 @@ class PostgresConnector:
                 self._conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
             self._set_up(statement_timeout)
         except BaseException:
-            self._conn.close()
+            try:
+                self._conn.close()
+            except BaseException:
+                if redacting():
+                    log_event(log, WARNING, Event.POSTGRES_SETUP_CLOSE_FAILED)
+                raise
             raise
 
     def _run(self, sql: str) -> Sequence[Sequence[Any]]:
@@ -135,7 +156,12 @@ class PostgresConnector:
                 rows: Sequence[Sequence[Any]] = cur.fetchall() if cur.description else []
         except BaseException:
             if not self._snapshot:
-                self._conn.rollback()
+                try:
+                    self._conn.rollback()
+                except BaseException:
+                    if redacting():
+                        log_event(log, WARNING, Event.POSTGRES_ROLLBACK_FAILED)
+                    raise
             raise
         if not self._snapshot:
             self._conn.commit()
@@ -154,20 +180,13 @@ class PostgresConnector:
             self._run("set extra_float_digits = 1")
         else:
             self._run("set extra_float_digits = 3")
-            log.warning(
-                "server version %s prints floats with 17 digits, not the shortest form; "
-                "floats may differ from other databases that print the shortest form",
-                version,
-            )
+            log_event(log, WARNING, Event.LEGACY_FLOATS, version)
         if statement_timeout is not None:
             self._run(f"set statement_timeout = {max(1, round(statement_timeout * 1000))}")
 
         encoding = str(self._run("show server_encoding")[0][0])
         if encoding.upper() == "SQL_ASCII":
-            log.warning(
-                "server encoding is SQL_ASCII: text is hashed as stored bytes, so non-ASCII "
-                "text matches only a database that stores the same bytes"
-            )
+            log_event(log, WARNING, Event.SQL_ASCII)
 
         # Under the C locale lower() changes ASCII letters only. Python and DuckDB
         # lowercase all of Unicode, so --ignore-case would disagree on 'Я'. The

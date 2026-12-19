@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
+from logging import ERROR, WARNING
 from pathlib import Path
 from shutil import rmtree
 from tempfile import mkdtemp
@@ -12,33 +13,43 @@ from weakref import finalize
 
 from whydiff.connectors.base import Connector
 from whydiff.dialects.duckdb import DuckDBDialect
-from whydiff.log import get_logger
+from whydiff.log import get_logger, log_event
+from whydiff.log_events import Event
+from whydiff.security.output import redacting
 from whydiff.security.redact import redact_error
 
 log = get_logger("connect")
 
 
-def _remove_spill(spill: Path) -> bool:
+def _remove_spill(spill: Path, *, value_free: bool = False) -> bool:
     try:
         rmtree(spill)
     except OSError as error:
         if isinstance(error, FileNotFoundError) and error.filename == str(spill):
             return True
-        log.warning(
-            "Could not remove the private DuckDB spill directory (%s).",
-            redact_error(str(error)),
-        )
+        if value_free or redacting():
+            log_event(log, WARNING, Event.SPILL_FAILED)
+        else:
+            log.warning(
+                "Could not remove the private DuckDB spill directory (%s).",
+                redact_error(str(error)),
+            )
         return False
     return True
 
 
-def _finalize_connection(connection: Any, spill: Path) -> None:
+def _finalize_connection(connection: Any, spill: Path, *, value_free: bool) -> None:
     try:
         connection.close()
     except Exception as error:
-        log.warning("Could not close the managed DuckDB connection (%s).", redact_error(str(error)))
+        if value_free or redacting():
+            log_event(log, WARNING, Event.DUCKDB_CLOSE_FAILED)
+        else:
+            log.warning(
+                "Could not close the managed DuckDB connection (%s).", redact_error(str(error))
+            )
     else:
-        _remove_spill(spill)
+        _remove_spill(spill, value_free=value_free)
 
 
 class DuckDBConnector:
@@ -92,6 +103,8 @@ class DuckDBConnector:
             try:
                 rmtree(spill)
             except OSError:
+                if redacting():
+                    log_event(log, WARNING, Event.SPILL_FAILED)
                 error.add_note("Removing the private DuckDB spill directory also failed.")
             if isinstance(error, duckdb.Error) and "different configuration" in str(error):
                 raise ValueError(
@@ -101,7 +114,10 @@ class DuckDBConnector:
             raise
         self._temp_directory = spill
         # Hold the raw handle, not the wrapper, so GC can close it before removing its spill.
-        self._finalizer = finalize(self, _finalize_connection, self._conn, spill)
+        # Finalization can run after the CLI has restored its output policy.
+        self._finalizer = finalize(
+            self, _finalize_connection, self._conn, spill, value_free=redacting()
+        )
         try:
             self._set_up(duckdb.Error, spill, Path(path) if read_only else None)
         except BaseException as error:
@@ -130,11 +146,14 @@ class DuckDBConnector:
         icu_error = self._load_icu(duckdb_error)
         if icu_error is not None:
             self.dialect.icu_error = icu_error
-            log.warning(
-                "could not load the DuckDB icu extension (%s); columns with a time zone "
-                "cannot be compared",
-                redact_error(icu_error),
-            )
+            if redacting():
+                log_event(log, WARNING, Event.ICU_FAILED)
+            else:
+                log.warning(
+                    "could not load the DuckDB icu extension (%s); columns with a time zone "
+                    "cannot be compared",
+                    redact_error(icu_error),
+                )
         else:
             # timestamptz is converted to UTC explicitly, but a type compared as
             # plain text (timetz, say) would print in the local zone
@@ -230,7 +249,7 @@ class DuckDBConnector:
         try:
             self._conn.execute("ROLLBACK")
         except BaseException as error:
-            log.error("DuckDB snapshot rollback failed. The managed connection is unusable.")
+            log_event(log, ERROR, Event.DUCKDB_ROLLBACK_FAILED)
             self._close_after_failure(error)
             raise
 
@@ -239,6 +258,8 @@ class DuckDBConnector:
         try:
             self._close_owned()
         except BaseException:
+            if redacting():
+                log_event(log, WARNING, Event.DUCKDB_CLOSE_FAILED)
             error.add_note("Closing the managed DuckDB connection also failed.")
 
     def execute(self, sql: str) -> Sequence[Sequence[Any]]:

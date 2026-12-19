@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from logging import DEBUG
 from typing import Any
 
-from whydiff.log import get_logger
+from whydiff.log import get_logger, log_event
+from whydiff.log_events import Event
+from whydiff.security.output import redacting, value_free_output
 from whydiff.security.redact import credential_context
 
 log = get_logger("engine")
@@ -20,7 +23,17 @@ def _cancel(*conns: object) -> None:
             try:
                 cancel()
             except Exception:
-                log.debug("cancel failed", exc_info=True)
+                if redacting():
+                    log_event(log, DEBUG, Event.CANCEL_FAILED)
+                else:
+                    log.debug("cancel failed", exc_info=True)
+
+
+def _query(call: Any, value_free: bool) -> Any:
+    if value_free:
+        with value_free_output():
+            return call()
+    return call()
 
 
 def _both(parallel: bool, left: Any, right: Any, conns: Sequence[object] = ()) -> tuple[Any, Any]:
@@ -33,8 +46,8 @@ def _both(parallel: bool, left: Any, right: Any, conns: Sequence[object] = ()) -
     if not parallel:
         return left(), right()
     with ThreadPoolExecutor(max_workers=2) as pool:
-        a = pool.submit(credential_context().run, left)
-        b = pool.submit(credential_context().run, right)
+        a = pool.submit(credential_context().run, _query, left, redacting())
+        b = pool.submit(credential_context().run, _query, right, redacting())
         try:
             done, _ = wait((a, b), return_when=FIRST_EXCEPTION)
             for future in (a, b):

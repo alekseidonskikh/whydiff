@@ -418,3 +418,50 @@ def test_multiple_tcp_hosts_keep_strict_tls(servers: tuple[Path, int, int, Path]
         PostgresConnector(dsn)
     with closing(PostgresConnector(make_conninfo(dsn, host=f"{CERT_NAME},{CERT_NAME}"))) as conn:
         _assert_transport(conn, tls=True)
+
+
+@pytest.mark.parametrize("side", ["source", "target"])
+def test_redacted_cli_prints_only_static_tls_hint(
+    side: str, servers: tuple[Path, int, int, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, tls_port, _, _ = servers
+    missing_ca = root / "c4_private_missing_ca.crt"
+    login = f"postgresql://{USER}:{PASSWORD}@localhost:{tls_port}/postgres?"
+    broken = login + urlencode({"sslrootcert": str(missing_ca)})
+    valid = login + urlencode({"sslrootcert": str(root / "trusted.crt")})
+    source, target = (broken, valid) if side == "source" else (valid, broken)
+    table = "pg_catalog.pg_am"
+    args = ["diff", source, table, target, table, "-k", "oid", "-vv"]
+    assert main(args) == 2
+    assert "c4_private_missing_ca.crt" in capsys.readouterr().err
+    assert main([*args, "--redact"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"could not open the {side} PostgreSQL connection" in captured.err
+    assert "whydiff requires verified TLS by default" in captured.err
+    assert f"sslrootcert=... or pass --allow-insecure-{side}" in captured.err
+    for marker in (str(root), "c4_private_missing_ca", "localhost", USER, PASSWORD, "Traceback"):
+        assert marker not in captured.err
+
+
+@pytest.mark.parametrize(("sslmode", "level"), [("prefer", "WARNING"), ("verify-full", "INFO")])
+def test_redacted_cli_keeps_transport_warning_level(
+    sslmode: str,
+    level: str,
+    servers: tuple[Path, int, int, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, tls_port, _, _ = servers
+    query = urlencode({"sslrootcert": str(root / "trusted.crt"), "sslmode": sslmode})
+    uri = f"postgresql://{USER}:{PASSWORD}@localhost:{tls_port}/postgres?{query}"
+    table = "pg_catalog.pg_am"
+    args = [
+        "diff", uri, table, uri, table, "-k", "oid", "--redact", "-vv",
+        "--allow-insecure-source", "--allow-insecure-target",
+    ]  # fmt: skip
+    assert main(args) == 0
+    captured = capsys.readouterr()
+    assert f"{level:<5} PostgreSQL transport opt-in. TLS is in use" in captured.err
+    assert "IDENTICAL" in captured.out
+    for marker in (str(root), "localhost", USER, PASSWORD):
+        assert marker not in captured.out + captured.err

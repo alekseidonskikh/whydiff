@@ -184,11 +184,41 @@ an incomplete comparison and suggests a larger budget when nothing fits.
   snapshot. Long transactions can hold back vacuum; prefer a replica or use
   `--statement-timeout` to limit individual queries. `--no-snapshot` allows
   the data seen by later queries to change.
-- Reports contain normalized row values, table names and filters. Diagnoses
-  can quote values, including at INFO log level, and DEBUG can show SQL.
-  `--samples 0` removes examples only; it is not a redaction mode. Keep reports
-  and logs private when comparing sensitive data. Python applications configure
-  their own logging and do not automatically get the CLI's safe formatter.
+### Value-free CLI output
+
+The default report can include normalized row values, filters and details about
+individual differences. Diagnoses can quote values at INFO, and DEBUG can show
+SQL. `--samples 0` removes only examples. Credential masking alone leaves
+arbitrary data values visible.
+
+Use `--redact` to hide values throughout whydiff's CLI output. It works with
+text and JSON, at every verbosity, including with `--samples 0`.
+
+```bash
+whydiff diff duckdb:///source.duckdb main.orders duckdb:///target.duckdb main.orders --key id
+whydiff diff duckdb:///source.duckdb main.orders duckdb:///target.duckdb main.orders --key id --redact
+whydiff diff duckdb:///source.duckdb main.orders duckdb:///target.duckdb main.orders --key id --redact --json -vv
+```
+
+| Output | With `--redact` |
+|---|---|
+| Report format | Text marks the report as redacted. JSON keeps the usual fields and adds `"redacted": true`. |
+| Counts and coverage | Status, row and duplicate counts, bucket statistics, coverage, normalization rules and elapsed time remain visible. |
+| Metadata | Backend labels and table, schema, column and key column names remain visible. Exact matches to known credentials in dynamic names are hidden, including short matches. Types use fixed labels, with `other` for descriptions outside the safe set. |
+| Filters and examples | Each supplied filter, including an empty one, appears as `"[redacted]"`. Absent filters stay `null` in JSON. The `samples` array is empty. |
+| Diagnoses | Category, scope, column and counts remain visible. Messages use fixed text without values or hypothesis parameters. Unknown categories and scopes appear as `unknown`. |
+| Progress and errors | Logs can show query stages, sides, times and counts. Errors and warnings use fixed descriptions, including a TLS hint when whydiff recognizes the failure. SQL text, connection URIs and paths, driver messages and tracebacks are omitted. |
+
+The report still contains exact aggregates and identifiers. Names and counts
+for small groups can reveal sensitive information. Review the output before
+sharing it.
+
+Redaction controls only whydiff's CLI output. Queries still run with the
+original filters, and compared values can still be read and held in memory or
+spilled to disk. Process arguments, database files and logs written directly
+by servers, drivers or other software are outside this boundary. Filters
+remain trusted SQL. Python applications receive the full `DiffResult` and
+manage their own logging, error handling and serialization.
 
 ### DuckDB connections
 

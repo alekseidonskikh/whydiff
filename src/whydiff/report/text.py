@@ -19,8 +19,14 @@ def _key(sample: RowSample) -> str:
 
 
 def render_text(result: DiffResult) -> str:
+    return _render_text(result)
+
+
+def _render_text(result: DiffResult, *, redacted: bool = False) -> str:
     lines: list[str] = []
     add = lines.append
+    if redacted:
+        add("Redacted report (values hidden)")
     add(f"source   {result.source}")
     add(f"target   {result.target}")
     add(f"key      {', '.join(result.key)}")
@@ -100,6 +106,11 @@ def render_text(result: DiffResult) -> str:
             share = (
                 f"{d.rows:,} of {d.of_rows:,} {d.scope}" if d.of_rows else f"{d.rows:,} {d.scope}"
             )
+            if redacted:
+                # The projected message never contains the column name.
+                column = f" ({d.column})" if d.column else ""
+                add(f"  {d.kind}{column}: {d.message}  ({share})")
+                continue
             # value patterns are about one column; other findings name theirs in the message
             per_column = d.column and d.kind not in ("range", "concentrated", "swapped")
             prefix = f"{d.column}: " if per_column else ""

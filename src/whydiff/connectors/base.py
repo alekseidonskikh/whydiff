@@ -8,8 +8,10 @@ from inspect import getattr_static
 from typing import Any, Protocol, runtime_checkable
 
 from whydiff.dialects.base import Dialect
-from whydiff.log import get_logger, shorten_sql
+from whydiff.log import get_logger, log_event, shorten_sql
+from whydiff.log_events import Event
 from whydiff.model import Column, TableRef
+from whydiff.security.output import redacting
 
 log = get_logger("sql")
 
@@ -53,14 +55,28 @@ def run_query(conn: Connector, sql: str, label: str) -> Sequence[Sequence[Any]]:
     """
     if not log.isEnabledFor(logging.DEBUG):
         return conn.execute(sql)
-    log.debug("%s: %s", label, shorten_sql(sql))
+    value_free = redacting()
+    stage = label.partition(" % ")[0]
+    if value_free:
+        log_event(log, logging.DEBUG, Event.SQL_STARTED, stage)
+    else:
+        log.debug("%s: %s", label, shorten_sql(sql))
     started = time.perf_counter()
     try:
         rows = conn.execute(sql)
     except Exception:
-        log.debug("%s failed after %.3fs", label, time.perf_counter() - started)
+        elapsed = time.perf_counter() - started
+        if value_free:
+            log_event(log, logging.DEBUG, Event.SQL_FAILED, stage, elapsed)
+        else:
+            log.debug("%s failed after %.3fs", label, elapsed)
         raise
-    log.debug("%s: %s rows in %.3fs", label, f"{len(rows):,}", time.perf_counter() - started)
+    if value_free:
+        log_event(
+            log, logging.DEBUG, Event.SQL_FINISHED, stage, len(rows), time.perf_counter() - started
+        )
+    else:
+        log.debug("%s: %s rows in %.3fs", label, f"{len(rows):,}", time.perf_counter() - started)
     return rows
 
 

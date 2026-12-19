@@ -7,13 +7,14 @@ The report goes to stdout; logs (``-v``, ``-vv``) and errors go to stderr.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
 import traceback
 from collections.abc import Sequence
 from contextlib import ExitStack
-from logging import DEBUG
+from logging import DEBUG, WARNING
 from typing import NoReturn
 
 from pydantic import ValidationError
@@ -21,9 +22,13 @@ from pydantic import ValidationError
 from whydiff import __version__, defaults
 from whydiff.connectors import SUPPORTED_SCHEMES, Connector, connect
 from whydiff.engine import diff_tables
-from whydiff.log import configure_logging, get_logger, printable
+from whydiff.log import configure_logging, get_logger, log_event, printable, scoped_redacted_logging
+from whydiff.log_events import Event
 from whydiff.normalize import NormalizationRules
 from whydiff.report import DiffResult, Status, render_text
+from whydiff.report.redacted import project_report
+from whydiff.report.text import _render_text
+from whydiff.security.output import redacting, value_free_output
 from whydiff.security.redact import (
     credential_scope,
     redact_error,
@@ -70,11 +75,17 @@ def _clarify_libpq_advice(message: str) -> str:
 
 class _ArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
+        if redacting():
+            super().error("invalid command-line arguments")
         super().error(printable(redact_error(message)))
 
 
 class _ConnectionInputError(ValueError):
     """A CLI connection input error with a message safe to display."""
+
+
+class _ParserExit(SystemExit):
+    """Exit after argparse has printed a controlled message."""
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -191,6 +202,9 @@ def _parser() -> argparse.ArgumentParser:
         help="count extra rows per native key over each filtered table (extra scan)",
     )
     d.add_argument("--json", action="store_true", help="print the result as JSON")
+    d.add_argument(
+        "--redact", action="store_true", help="hide values in the report, logs and errors"
+    )
     return parser
 
 
@@ -207,12 +221,44 @@ def _verbosity(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if not _requests_redaction(argv):
+        return _main(argv)
+    try:
+        with value_free_output(), scoped_redacted_logging():
+            return _main(argv)
+    except KeyboardInterrupt:
+        return _interrupted()
+    except _ParserExit:
+        raise
+    except (Exception, SystemExit):
+        return _fail("could not complete the redacted comparison")
+
+
+def _requests_redaction(argv: Sequence[str]) -> bool:
+    for token in argv:
+        if token == "--":
+            break
+        flag = token.partition("=")[0]
+        # Match argparse's option prefixes, even when the flag has an invalid value.
+        if flag.startswith("--") and len(flag) > 2 and "--redact".startswith(flag):
+            return True
+    return False
+
+
+def _main(argv: Sequence[str]) -> int:
     password = os.environ.get("PGPASSWORD", "")
     # Argparse can echo a full URI or an option's value before validation.
     uris = [arg[uri.start() :] for arg in argv if (uri := URI.search(arg))]
     with credential_scope(uris, password=password):
         remember_credentials(*uris)
-        args = _parser().parse_args(argv)
+        try:
+            args = _parser().parse_args(argv)
+        except SystemExit as exc:
+            if redacting() and type(exc.code) is int and exc.code in (0, 2):
+                raise _ParserExit(exc.code) from None
+            raise
+    if args.redact and not redacting():
+        return _fail("could not enable redacted output")
     with credential_scope([args.source, args.target], password=password):
         return _run(args)
 
@@ -276,7 +322,42 @@ def _close_connection(connection: Connector) -> None:
     try:
         connection.close()
     except Exception as exc:
-        log.warning("Could not close the database connection (%s).", redact_error(str(exc)))
+        if redacting():
+            log_event(log, WARNING, Event.CONNECTION_CLOSE_FAILED)
+        else:
+            log.warning("Could not close the database connection (%s).", redact_error(str(exc)))
+
+
+def _fail(message: str) -> int:
+    print(f"whydiff: error: {message}", file=sys.stderr)
+    return 2
+
+
+def _interrupted() -> int:
+    print("whydiff: interrupted", file=sys.stderr)
+    return 130
+
+
+def _tls_hint(side: str, *, hba: bool) -> None:
+    flag = f"--allow-insecure-{side}"
+    if hba:
+        advice = (
+            "Check pg_hba.conf for a rule that allows this TLS connection. "
+            f"For a trusted local database configured to accept plaintext, use {flag}."
+        )
+    else:
+        advice = f"Use sslrootcert=... or pass {flag} for a trusted local database."
+    print(f"whydiff requires verified TLS by default. {advice}", file=sys.stderr)
+
+
+def _connection_error(side: str, scheme: str) -> str:
+    name = {
+        "postgres": "PostgreSQL",
+        "postgresql": "PostgreSQL",
+        "greenplum": "Greenplum",
+        "duckdb": "DuckDB",
+    }.get(scheme, "database")
+    return f"could not open the {side} {name} connection"
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -290,6 +371,8 @@ def _run(args: argparse.Namespace) -> int:
             case_insensitive=args.ignore_case,
         )
     except ValidationError as exc:
+        if redacting():
+            return _fail("invalid comparison options")
         # the fields that can fail are named like their options, so the message names the flag
         for err in exc.errors():
             flag = "--" + str(err["loc"][0]).replace("_", "-")
@@ -304,9 +387,10 @@ def _run(args: argparse.Namespace) -> int:
         ("target", target_scheme, args.allow_insecure_target),
     ):
         if opt_in and scheme == "duckdb":
-            log.warning("--allow-insecure-%s is ignored for DuckDB", side)
+            log_event(log, WARNING, Event.IGNORE_TRANSPORT_OPT_IN, side)
 
     strict_connection_side = None
+    connection_side: str | None = "source"
     options = {"statement_timeout": args.statement_timeout, "snapshot": not args.no_snapshot}
     try:
         with ExitStack() as stack:
@@ -315,17 +399,18 @@ def _run(args: argparse.Namespace) -> int:
             source = _open_connection(
                 args.source, "source", allow_insecure_transport=source_insecure, **options
             )
-            strict_connection_side = None
             stack.callback(_close_connection, source)
             target = source
             if (args.target, target_insecure) != (args.source, source_insecure):
-                if target_scheme in POSTGRES_SCHEMES and not target_insecure:
-                    strict_connection_side = "target"
+                connection_side = "target"
+                strict_connection_side = (
+                    "target" if target_scheme in POSTGRES_SCHEMES and not target_insecure else None
+                )
                 target = _open_connection(
                     args.target, "target", allow_insecure_transport=target_insecure, **options
                 )
-                strict_connection_side = None
                 stack.callback(_close_connection, target)
+            connection_side = strict_connection_side = None
             result = diff_tables(
                 source,
                 args.source_table,
@@ -347,12 +432,23 @@ def _run(args: argparse.Namespace) -> int:
             )
     except KeyboardInterrupt:
         # running queries were cancelled and the connections closed on the way out
-        print("whydiff: interrupted", file=sys.stderr)
-        return 130
+        return _interrupted()
     except _ConnectionInputError as exc:
-        print(f"whydiff: error: {exc}", file=sys.stderr)
-        return 2
+        if not redacting():
+            return _fail(str(exc))
+        if connection_side is None:
+            return _fail("comparison failed")
+        scheme = source_scheme if connection_side == "source" else target_scheme
+        return _fail(_connection_error(connection_side, scheme))
     except Exception as exc:
+        if redacting():
+            if connection_side is None:
+                return _fail("comparison failed")
+            scheme = source_scheme if connection_side == "source" else target_scheme
+            code = _fail(_connection_error(connection_side, scheme))
+            if strict_connection_side is not None and (match := _TLS_DIAGNOSTIC.search(str(exc))):
+                _tls_hint(strict_connection_side, hba=bool(match["hba"]))
+            return code
         message = str(exc)
         tls_match = _TLS_DIAGNOSTIC.search(message) if strict_connection_side is not None else None
         # Classify the original diagnostic, then mask it before rewriting advice.
@@ -360,25 +456,32 @@ def _run(args: argparse.Namespace) -> int:
         if tls_match:
             message = _clarify_libpq_advice(message)
         print(f"whydiff: error: {printable(message)}", file=sys.stderr)
-        if tls_match:
-            flag = f"--allow-insecure-{strict_connection_side}"
-            if tls_match["hba"]:
-                advice = (
-                    "Check pg_hba.conf for a rule that allows this TLS connection. "
-                    f"For a trusted local database configured to accept plaintext, use {flag}."
-                )
-            else:
-                advice = f"Use sslrootcert=... or pass {flag} for a trusted local database."
-            print(f"whydiff requires verified TLS by default. {advice}", file=sys.stderr)
+        if tls_match and strict_connection_side is not None:
+            _tls_hint(strict_connection_side, hba=bool(tls_match["hba"]))
         if tls_match and log.isEnabledFor(DEBUG):
             trace = redact_error(traceback.format_exc()).rstrip()
             log.debug("traceback\n%s", _clarify_libpq_advice(trace))
         else:
             log.debug("traceback", exc_info=True)
         return 2
-    report = _mask_report(result)
-    print(report.model_dump_json(indent=2) if args.json else render_text(report))
-    return 0 if result.status is Status.IDENTICAL else 1
+    code = 0 if result.status is Status.IDENTICAL else 1
+    if redacting():
+        report = project_report(result)
+        output = (
+            json.dumps(
+                {**report.model_dump(mode="json"), "redacted": True},
+                ensure_ascii=False,
+                allow_nan=False,
+                indent=2,
+            )
+            if args.json
+            else _render_text(report, redacted=True)
+        )
+    else:
+        report = _mask_report(result)
+        output = report.model_dump_json(indent=2) if args.json else render_text(report)
+    print(output)
+    return code
 
 
 if __name__ == "__main__":

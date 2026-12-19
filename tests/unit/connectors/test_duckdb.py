@@ -5,6 +5,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from shutil import rmtree
 from threading import Event
 from types import ModuleType
 from unittest.mock import Mock, call
@@ -325,3 +326,57 @@ def test_concurrent_diff_cannot_open_another_managed_snapshot(managed_driver: Mo
         call("BEGIN TRANSACTION"),
         call("ROLLBACK"),
     ]
+
+
+def test_redacted_duckdb_cleanup_events_do_not_expose_details(
+    managed_driver: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from whydiff.cli import main
+
+    raw = managed_driver.return_value
+    raw.execute.side_effect = [None, RuntimeError("c4_private_query"), RuntimeError("c4_rollback")]
+    raw.close.side_effect = [OSError("c4_raw_close"), None, None]
+    remove_side_effects = [OSError("c4_private_spill")]
+    from whydiff.connectors import duckdb as managed
+
+    def remove(path: Path) -> None:
+        if remove_side_effects:
+            raise remove_side_effects.pop()
+        rmtree(path)
+
+    monkeypatch.setattr(managed, "rmtree", remove)
+    assert (
+        main(["diff", "duckdb://", "lhs", "duckdb://", "rhs", "-k", "id", "--redact", "-vv"]) == 2
+    )
+    captured = capsys.readouterr()
+    assert captured.out == "" and "comparison failed" in captured.err
+    assert "snapshot rollback failed" in captured.err
+    assert "Could not close the managed DuckDB connection." in captured.err
+    assert "Could not remove the private DuckDB spill directory." in captured.err
+    assert "c4_" not in captured.err and "Traceback" not in captured.err
+
+
+def test_deferred_duckdb_finalizer_keeps_redaction(
+    managed_driver: Mock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from whydiff.log import configure_logging
+    from whydiff.security.output import value_free_output
+
+    with value_free_output():
+        conn = DuckDBConnector()
+    spill = Path(managed_driver.call_args.kwargs["config"]["temp_directory"])
+    raw = managed_driver.return_value
+    # Invoke the registered finalizer outside the invocation that created it.
+    raw.close.side_effect = OSError("c4_deferred_cleanup_secret")
+    configure_logging()
+    try:
+        conn._finalizer()
+        captured = capsys.readouterr()
+        assert "WARNING Could not close the managed DuckDB connection." in captured.err
+        assert "c4_deferred_cleanup_secret" not in captured.err
+    finally:
+        raw.close.side_effect = None
+        raw.close()
+        rmtree(spill)
