@@ -30,7 +30,7 @@ from whydiff.report.models import (
 )
 from whydiff.report.redacted import project_report
 from whydiff.security.output import value_free_output
-from whydiff.security.redact import credential_scope
+from whydiff.security.redact import credential_scope, remember_credentials
 
 MARKER = "c4_private_Ж'\\text"
 ARGS = ["diff", "duckdb:///private-a", "lhs", "duckdb:///private-b", "rhs", "-k", "id"]
@@ -239,6 +239,81 @@ def test_qualified_metadata_hides_short_exact_match_when_c1_removes_a_dot(
 
 
 @pytest.mark.parametrize(
+    ("label", "credential", "expected"),
+    [
+        ("postgres:c4_cross_boundary.orders", "postgres:c4_cross_boundary", "postgres:[redacted]"),
+        ("postgres:sales.orders", "postgres", "postgres:sales.orders"),
+        ("postgres://reader:p.7@db.invalid/t", "", "postgres://reader:***@db.invalid/t"),
+        (
+            "postgres://reader:c4_other_credential@db.invalid/t",
+            "db.invalid",
+            "postgres:[redacted]",
+        ),
+    ],
+)
+def test_table_label_preserves_full_label_masking(
+    label: str, credential: str, expected: str, result: DiffResult
+) -> None:
+    result.source = label
+    with credential_scope([], password=credential):
+        assert project_report(result).source == expected
+
+
+def test_table_label_hides_identifier_when_masking_removes_backend_separator(
+    result: DiffResult,
+) -> None:
+    result.source = "postgres:cross_boundary:public"
+    with credential_scope([], password="postgres"):
+        remember_credentials("postgres:cross_boundary", "postgres:public")
+        assert project_report(result).source == "postgres:[redacted]"
+
+
+@pytest.mark.parametrize(
+    ("descriptor", "expected"),
+    [
+        ("DECIMAL(12, 2)", "decimal(12, 2)"),
+        ("NUMERIC(20)", "numeric(20)"),
+        ("NUMERIC(9,0)", "numeric(9,0)"),
+        ("CHAR(4)", "char(4)"),
+        ("CHARACTER(4)", "character(4)"),
+        ("VARCHAR (120)", "varchar (120)"),
+        ("CHARACTER VARYING(24)", "character varying(24)"),
+        ("TIMESTAMP(0)", "timestamp(0)"),
+        ("TIMESTAMP(3) WITHOUT TIME ZONE", "timestamp(3) without time zone"),
+        ("TIMESTAMP(6) WITH TIME ZONE", "timestamp(6) with time zone"),
+        ("TIMESTAMPTZ(3)", "timestamptz(3)"),
+        ("DECIMAL(0,0)", "[redacted]"),
+        ("DECIMAL(2,3)", "[redacted]"),
+        ("NUMERIC(12,-2)", "[redacted]"),
+        ("NUMERIC(12, c4_type_marker)", "[redacted]"),
+        ("VARCHAR(+12)", "[redacted]"),
+        ("CHARACTER VARYING(\uff14)", "[redacted]"),
+        ("VARCHAR(12)\n", "[redacted]"),
+        ("TIMESTAMP(3,2)", "[redacted]"),
+        ("TIMESTAMP(99)", "[redacted]"),
+        ("TIMESTAMP(3) AT TIME ZONE 'c4_type_marker'", "[redacted]"),
+        ("ENUM('c4_type_marker')", "[redacted]"),
+        ("STRUCT(c4_type_marker DECIMAL(12,2))", "[redacted]"),
+        ("custom(12)", "[redacted]"),
+    ],
+)
+def test_projection_allows_only_safe_parameterized_types(
+    descriptor: str, expected: str, result: DiffResult
+) -> None:
+    result.schema_diff.type_mismatches[0].source_type = descriptor
+    assert project_report(result).schema_diff.type_mismatches[0].source_type == expected
+
+
+@pytest.mark.parametrize("credential", ["numeric(1234,1000)", "1234,1000"])
+def test_parameterized_type_metadata_hides_known_credentials(
+    credential: str, result: DiffResult
+) -> None:
+    result.schema_diff.type_mismatches[0].source_type = "NUMERIC(1234,1000)"
+    with credential_scope([], password=credential):
+        assert project_report(result).schema_diff.type_mismatches[0].source_type == "[redacted]"
+
+
+@pytest.mark.parametrize(
     "arguments",
     [
         ["--redact", "--max-rows", MARKER],
@@ -374,9 +449,24 @@ def test_redacted_errors_are_static(
     [
         ("--where", f"x = '{MARKER}';", "invalid SQL filter (--where)"),
         ("--target-where", f"(x = '{MARKER}'", "invalid SQL filter (--target-where)"),
-        ("--key", MARKER, "key columns not found in both tables (--key)"),
-        ("--columns", MARKER, "selected columns not found in both tables (--columns)"),
-        ("--exclude", MARKER, "excluded columns not found in either table (--exclude)"),
+        ("--key", MARKER, "key columns not found in both tables (--key, 1 missing)"),
+        ("--columns", MARKER, "selected columns not found in both tables (--columns, 1 missing)"),
+        ("--exclude", MARKER, "excluded columns not found in either table (--exclude, 1 missing)"),
+        (
+            "--key",
+            f"id,{MARKER},other_missing,{MARKER}",
+            "key columns not found in both tables (--key, 2 missing)",
+        ),
+        (
+            "--columns",
+            f"{MARKER},other_missing",
+            "selected columns not found in both tables (--columns, 2 missing)",
+        ),
+        (
+            "--exclude",
+            f"{MARKER},other_missing",
+            "excluded columns not found in either table (--exclude, 2 missing)",
+        ),
     ],
 )
 def test_redacted_validation_does_not_echo_selectors_or_filters(

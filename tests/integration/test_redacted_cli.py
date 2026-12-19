@@ -115,6 +115,32 @@ def test_redacted_duckdb_sql_failure_and_enum_metadata(
     assert "c4_duckdb_driver_literal" not in captured.err and "Traceback" not in captured.err
 
 
+@pytest.mark.duckdb
+def test_redacted_duckdb_preserves_decimal_precision_and_hides_struct_fields(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = duckdb_file(
+        tmp_path,
+        "create table lhs(id int, amount decimal(12,2), fee numeric(10,4), "
+        "entry struct(c4_nested_descriptor_secret varchar)); "
+        "create table rhs(id int, amount numeric(14,3), fee decimal(11,2), entry varchar)",
+    )
+    uri = f"duckdb://{path}"
+    args = ["diff", uri, "lhs", uri, "rhs", "-k", "id", "--json"]
+    assert main(args) == 0
+    unredacted = capsys.readouterr()
+    assert "c4_nested_descriptor_secret" in unredacted.out
+    assert main([*args, "--redact"]) == 0
+    captured = capsys.readouterr()
+    mismatches = json.loads(captured.out)["schema_diff"]["type_mismatches"]
+    assert {m["column"]: (m["source_type"], m["target_type"]) for m in mismatches} == {
+        "amount": ("decimal(12,2)", "decimal(14,3)"),
+        "fee": ("decimal(10,4)", "decimal(11,2)"),
+        "entry": ("[redacted]", "varchar"),
+    }
+    assert "c4_nested_descriptor_secret" not in captured.out + captured.err
+
+
 @pytest.fixture
 def pg_redaction_data(postgres: Any) -> Generator[tuple[str, str, str]]:
     pg_uri = os.environ.get("WHYDIFF_TEST_PG_URI")

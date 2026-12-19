@@ -204,10 +204,16 @@ whydiff diff duckdb:///source.duckdb main.orders duckdb:///target.duckdb main.or
 |---|---|
 | Report format | Text marks the report as redacted. JSON keeps the usual fields and adds `"redacted": true`. |
 | Counts and coverage | Status, row and duplicate counts, bucket statistics, coverage, normalization rules and elapsed time remain visible. |
-| Metadata | Backend labels and table, schema, column and key column names remain visible. Dynamic names use the usual masking for URI and DSN passwords and long known credentials at word boundaries. Exact matches to known credentials are hidden at any length. Types use fixed labels, with `[redacted]` for descriptions outside the safe set. |
+| Metadata | Backend labels and table, schema, column and key column names remain visible. Dynamic names use the usual masking for URI and DSN passwords and long known credentials at word boundaries. Exact matches to known credentials are hidden at any length. Types use allow-listed labels and numeric parameters. Other descriptors appear as `[redacted]`. |
 | Filters and examples | Each supplied filter, including an empty one, appears as `"[redacted]"`. Absent filters stay `null` in JSON. The `samples` array is empty. |
 | Diagnoses | Category, scope, column and counts remain visible. Messages use fixed text without values or hypothesis parameters. Unknown categories and scopes appear as `unknown`. |
-| Progress and errors | Logs can show query stages, sides, times and counts. Validation errors can name the relevant option and affected columns confirmed by the catalog, with credentials masked. Driver failures use fixed descriptions, including a TLS hint when whydiff recognizes the failure. SQL text, connection URIs and paths, driver messages and tracebacks are omitted. |
+| Progress and errors | Logs can show query stages, sides, times and counts. Validation errors can name the relevant option and affected columns confirmed by the catalog, with credentials masked. For missing columns, they report the count. Driver failures use fixed descriptions, including a TLS hint when whydiff recognizes the failure. SQL text, connection URIs and paths, driver messages and tracebacks are omitted. |
+
+Safe type labels include standard `DECIMAL` and `NUMERIC` with precision
+and optional scale, character types with a positive length, and
+`TIMESTAMP` with precision and an optional time zone qualifier. These
+parameters use ASCII digits. Descriptors such as `ENUM` and `STRUCT`
+remain hidden.
 
 The report still contains exact aggregates and identifiers. Names and counts
 for small groups can reveal sensitive information. Review the output before

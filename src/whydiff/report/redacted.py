@@ -1,5 +1,6 @@
 """Explicit value-free projection shared by both CLI report formats."""
 
+import re
 from collections.abc import Collection
 
 from whydiff.model import TypeFamily
@@ -25,6 +26,12 @@ _TYPES = frozenset(
     }
     | {family.value for family in TypeFamily}
 )  # fmt: skip
+_PARAMETERIZED_TYPE = re.compile(
+    r"(?:decimal|numeric) *\((?P<precision>[1-9][0-9]{0,3})(?: *, *(?P<scale>[0-9]{1,4}))?\)"
+    r"|(?:char|character|char varying|character varying|varchar) *\([1-9][0-9]{0,8}\)"
+    r"|timestamp *\([0-9]\)(?: (?:with|without) time zone)?"
+    r"|timestamptz *\([0-9]\)"
+)
 _FAMILIES = frozenset(family.value for family in TypeFamily)
 _COMPARED_AS = _FAMILIES | {f"{a} vs {b}" for a in _FAMILIES for b in _FAMILIES}
 
@@ -33,9 +40,24 @@ def table_label(value: str) -> str:
     name, separator, identifier = value.partition(":")
     if not separator or name not in BACKENDS:
         return "unknown"
-    if metadata(value) == HIDDEN:
-        return f"{name}:{HIDDEN}"
+    prefix = f"{name}:"
+    safe_label = metadata(value)
     safe_identifier = metadata(identifier)
+    if safe_label.startswith(prefix):
+        # A URI formed by the full label can mask more than the identifier alone.
+        from_label = safe_label[len(prefix) :]
+        if from_label != identifier and safe_identifier not in (identifier, from_label):
+            return f"{prefix}{HIDDEN}"
+        if from_label != identifier:
+            safe_identifier = from_label
+    else:
+        # Restore a masked backend only if it still lines up with the original separator.
+        safe_prefix = metadata(prefix)
+        if not safe_prefix.endswith(":") or safe_label not in (
+            safe_prefix + identifier,
+            safe_prefix + safe_identifier,
+        ):
+            return f"{prefix}{HIDDEN}"
     # Mask the whole identifier before splitting, so dots inside credentials stay protected.
     if safe_identifier != HIDDEN and "." in identifier:
         hidden_parts = [metadata(part) == HIDDEN for part in identifier.split(".")]
@@ -50,12 +72,20 @@ def table_label(value: str) -> str:
                 if len(hidden_parts) == len(safe_parts)
                 else HIDDEN
             )
-    return f"{name}:{safe_identifier}"
+    return f"{prefix}{safe_identifier}"
 
 
 def _safe_type(value: str) -> str:
     label = value.lower()
-    return label if label in _TYPES else HIDDEN
+    if label in _TYPES:
+        return label
+    match = _PARAMETERIZED_TYPE.fullmatch(label)
+    if match is None or metadata(value) != value or metadata(label) != label:
+        return HIDDEN
+    precision, scale = match.group("precision", "scale")
+    if scale is not None and int(scale) > int(precision):
+        return HIDDEN
+    return label
 
 
 def project_diagnosis(finding: Diagnosis, column_names: Collection[str]) -> Diagnosis:

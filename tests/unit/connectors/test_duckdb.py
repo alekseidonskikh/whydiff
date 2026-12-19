@@ -383,6 +383,7 @@ def test_deferred_duckdb_finalizer_keeps_redaction(
         rmtree(spill)
 
 
+@pytest.mark.parametrize("redacted", [False, True])
 @pytest.mark.parametrize(
     ("stage", "error", "warning"),
     [
@@ -394,6 +395,7 @@ def test_deferred_duckdb_finalizer_keeps_redaction(
     ],
 )
 def test_deferred_finalizer_does_not_report_unraisable_errors(
+    redacted: bool,
     stage: str,
     error: type[BaseException],
     warning: str,
@@ -405,7 +407,10 @@ def test_deferred_finalizer_does_not_report_unraisable_errors(
     from whydiff.log import configure_logging
     from whydiff.security.output import value_free_output
 
-    with value_free_output():
+    if redacted:
+        with value_free_output():
+            conn = DuckDBConnector()
+    else:
         conn = DuckDBConnector()
     spill = Path(managed_driver.call_args.kwargs["config"]["temp_directory"])
     raw = managed_driver.return_value
@@ -415,7 +420,8 @@ def test_deferred_finalizer_does_not_report_unraisable_errors(
         monkeypatch.setattr(managed, "rmtree", Mock(side_effect=error("c4_finalizer_secret")))
     elif stage == "warning":
         raw.close.side_effect = OSError("c4_finalizer_secret")
-        monkeypatch.setattr(managed, "log_event", Mock(side_effect=error("c4_finalizer_secret")))
+        module, attr = (managed, "log_event") if redacted else (managed.log, "warning")
+        monkeypatch.setattr(module, attr, Mock(side_effect=error("c4_finalizer_secret")))
     else:
         raw.close.side_effect = error("c4_finalizer_secret")
     configure_logging()

@@ -124,7 +124,9 @@ def _match_columns(
     if unknown:
         raise InvalidSchema(
             f"Excluded columns not found in either table: {unknown}",
-            summary="excluded columns not found in either table (--exclude)",
+            summary=(
+                f"excluded columns not found in either table (--exclude, {len(unknown)} missing)"
+            ),
         )
     key_ids = [_resolve_name(name, aliases, flag="--key") for name in key]
     if excluded_ids.intersection(key_ids):
@@ -178,7 +180,9 @@ def _match_columns(
     if missing_keys:
         raise InvalidSchema(
             f"Key columns not found in both tables: {missing_keys}",
-            summary="key columns not found in both tables (--key)",
+            summary=(
+                f"key columns not found in both tables (--key, {len(set(missing_keys))} missing)"
+            ),
         )
     if len(set(key_ids)) != len(key_ids):
         raise InvalidInput(
@@ -188,7 +192,9 @@ def _match_columns(
     if missing:
         raise InvalidSchema(
             f"Columns not found in both tables: {missing}",
-            summary="selected columns not found in both tables (--columns)",
+            summary=(
+                f"selected columns not found in both tables (--columns, {len(missing)} missing)"
+            ),
         )
     schema = SchemaDiff(
         compared_columns=[p.name for p in pairs],
