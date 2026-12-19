@@ -7,6 +7,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from inspect import getattr_static
 from typing import Any, Protocol, runtime_checkable
 
+from whydiff._validation import InvalidSchema
 from whydiff.dialects.base import Dialect
 from whydiff.log import get_logger, log_event, shorten_sql
 from whydiff.log_events import Event
@@ -94,9 +95,10 @@ def resolve_table(conn: Connector, table: TableRef, label: str = "table") -> Tab
         return table  # not found is reported by get_columns
     if len(found) > 1:
         names = ", ".join(f"{s}.{n}" for s, n in found)
-        raise LookupError(
+        raise InvalidSchema(
             f"Table {table} matches several tables that differ only in case: {names}; "
-            "write the name with the exact case"
+            "write the name with the exact case",
+            summary="table name is ambiguous; use the exact case",
         )
     actual_schema, actual_name = found[0]
     return TableRef(actual_schema if table.schema else None, actual_name)
@@ -105,5 +107,8 @@ def resolve_table(conn: Connector, table: TableRef, label: str = "table") -> Tab
 def get_columns(conn: Connector, table: TableRef, label: str = "columns") -> list[Column]:
     rows = run_query(conn, conn.dialect.columns_query(table), label)
     if not rows:
-        raise LookupError(f"Table {table} not found or has no columns")
+        raise InvalidSchema(
+            f"Table {table} not found or has no columns",
+            summary="table not found or has no columns",
+        )
     return [conn.dialect.column_from_row(str(r[0]), str(r[1]), r[2]) for r in rows]

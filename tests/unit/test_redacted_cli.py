@@ -12,6 +12,7 @@ import pytest
 
 from whydiff import cli
 from whydiff.connectors import base
+from whydiff.dialects.postgres import PostgresDialect
 from whydiff.engine.parallel import _both
 from whydiff.log import configure_logging, get_logger, log_event
 from whydiff.log_events import Event
@@ -123,7 +124,7 @@ def test_projection_all_fields(result: DiffResult) -> None:
     assert actual["schema_diff"]["type_mismatches"] == [
         {
             "column": "amount",
-            "source_type": "other",
+            "source_type": "[redacted]",
             "target_type": "text",
             "compared_as": "other vs text",
         }
@@ -166,6 +167,78 @@ def test_metadata_masks_exact_credentials_at_any_length(result: DiffResult, secr
 
 
 @pytest.mark.parametrize(
+    ("name", "secret", "shown"),
+    [
+        ("label password='p.x'", "p.x", "label password=***"),
+        (
+            "label postgres://reader:p.7@db.invalid/t",
+            "p.7",
+            "label postgres://reader:***@db.invalid/t",
+        ),
+        ("label (c4KnownCredential)", "c4KnownCredential", "label (***)"),
+    ],
+)
+@pytest.mark.parametrize("as_json", [False, True])
+def test_redacted_cli_keeps_c1_masking_in_metadata(
+    name: str,
+    secret: str,
+    shown: str,
+    as_json: bool,
+    result: DiffResult,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Only the long unlabelled credential is known to the CLI.
+    monkeypatch.setenv("PGPASSWORD", "c4KnownCredential")
+    result.source = f"duckdb:{name}"
+    result.key = [name]
+    result.diagnoses[0].column = name
+
+    def compare(*args: object, **kwargs: object) -> DiffResult:
+        log_event(get_logger(), logging.INFO, Event.DIAGNOSIS, "range", name, 1, 3, "changed")
+        return result
+
+    monkeypatch.setattr(cli, "connect", Mock())
+    monkeypatch.setattr(cli, "diff_tables", compare)
+    assert cli.main([*ARGS, "--redact", "-v", *(["--json"] if as_json else [])]) == 1
+    captured = capsys.readouterr()
+    assert secret not in captured.out
+    assert secret not in captured.err
+    assert f"INFO  diagnosis: range {shown} (1 of 3 changed)" in captured.err
+    if as_json:
+        report = json.loads(captured.out)
+        assert report["source"] == f"duckdb:{shown}"
+        assert report["key"] == [shown]
+        assert report["diagnoses"][0]["column"] == shown
+    else:
+        assert f"source   duckdb:{shown}" in captured.out
+        assert f"key      {shown}" in captured.out
+        assert f"range ({shown})" in captured.out
+
+
+def test_projection_hides_unknown_type_and_comparison_descriptors(result: DiffResult) -> None:
+    mismatch = result.schema_diff.type_mismatches[0]
+    mismatch.target_type = "custom_type"
+    mismatch.compared_as = "future family"
+    assert project_report(result).schema_diff.type_mismatches == [
+        TypeMismatch(
+            column="amount",
+            source_type="[redacted]",
+            target_type="[redacted]",
+            compared_as="[redacted]",
+        )
+    ]
+
+
+def test_qualified_metadata_hides_short_exact_match_when_c1_removes_a_dot(
+    result: DiffResult,
+) -> None:
+    result.source = "duckdb:pw.label password='p.x'"
+    with credential_scope([], password="pw"):
+        assert project_report(result).source == "duckdb:[redacted]"
+
+
+@pytest.mark.parametrize(
     "arguments",
     [
         ["--redact", "--max-rows", MARKER],
@@ -187,6 +260,40 @@ def test_argparse_redaction_starts_before_error(
     captured = capsys.readouterr()
     assert captured.out == "" and "usage: whydiff" in captured.err
     assert "invalid command-line arguments" in captured.err
+    assert "c4_private_" not in captured.err
+
+
+def test_redaction_preflight_matches_argparse_abbreviations(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parser = cli._parser()
+    full = "--redact"
+    for stop in range(3, len(full) + 1):
+        prefix = full[:stop]
+        args = [*ARGS, prefix]
+        assert cli._requests_redaction(args) is parser.parse_args(args).redact is True
+        after_separator = [*ARGS[:-3], "-k", "id", "--", prefix]
+        parsed = parser.parse_args(after_separator)
+        assert cli._requests_redaction(after_separator) is parsed.redact is False
+        assert parsed.target_table == prefix
+        malformed = [*ARGS, f"{prefix}={MARKER}"]
+        assert cli._requests_redaction(malformed)
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(malformed)
+        assert exc.value.code == 2
+    unrelated = [*ARGS, "--max-r", "3"]
+    assert cli._requests_redaction(unrelated) is parser.parse_args(unrelated).redact is False
+    capsys.readouterr()
+
+
+def test_redacted_argparse_shows_declared_flag_without_invalid_value(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*ARGS, "--redact", "--max-r", MARKER])
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert "invalid command-line arguments (--max-rows)" in captured.err
     assert "c4_private_" not in captured.err
 
 
@@ -247,18 +354,89 @@ def test_redacted_errors_are_static(
         expected = "could not open the target DuckDB connection"
     elif option == "missing_scheme":
         args[1] = MARKER
-        expected = "could not open the source database connection"
+        expected = "could not open the source database connection: expected a connection URI"
     elif option == "normalize":
         args += ["--decimal-scale", "-1"]
-        expected = "invalid comparison options"
+        expected = "invalid comparison options (--decimal-scale)"
     elif option == "budget":
         args += ["--max-rows", "0"]
+        expected = "--max-rows must be at least 1"
     assert cli.main(args) == 2
     captured = capsys.readouterr()
     assert captured.out == "" and expected in captured.err
     assert "c4_private_" not in captured.err and "Traceback" not in captured.err
     if option in {"connect", "budget", "driver"}:
         assert "WARNING Could not close the database connection." in captured.err
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "summary"),
+    [
+        ("--where", f"x = '{MARKER}';", "invalid SQL filter (--where)"),
+        ("--target-where", f"(x = '{MARKER}'", "invalid SQL filter (--target-where)"),
+        ("--key", MARKER, "key columns not found in both tables (--key)"),
+        ("--columns", MARKER, "selected columns not found in both tables (--columns)"),
+        ("--exclude", MARKER, "excluded columns not found in either table (--exclude)"),
+    ],
+)
+def test_redacted_validation_does_not_echo_selectors_or_filters(
+    flag: str,
+    value: str,
+    summary: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    connection = Mock(dialect=PostgresDialect())
+    columns = [("id", "integer", None)]
+    connection.execute.side_effect = [[], [], columns, columns]
+    monkeypatch.setattr(cli, "connect", Mock(return_value=connection))
+    args = ARGS[:-2] if flag == "--key" else ARGS
+    assert cli.main([*args, flag, value, "--redact"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == f"whydiff: error: {summary}\n"
+
+
+@pytest.mark.parametrize(
+    ("selector", "names", "visible", "hidden"),
+    [
+        ("pW", ("pw", "PW"), "'PW'", "'[redacted]'"),
+        ("cPwOL", ("cpwol", "CPWOL"), "'CPWOL'", "'c***ol'"),
+    ],
+)
+def test_redacted_validation_shows_only_masked_catalog_columns(
+    selector: str,
+    names: tuple[str, str],
+    visible: str,
+    hidden: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("PGPASSWORD", "pw")
+    connection = Mock(dialect=PostgresDialect())
+    columns = [(name, "integer", None) for name in ("id", *names)]
+    connection.execute.side_effect = [[], [], columns, columns]
+    monkeypatch.setattr(cli, "connect", Mock(return_value=connection))
+    assert cli.main([*ARGS, "--columns", selector, "--redact"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "column selector is ambiguous (--columns)" in captured.err
+    assert visible in captured.err and hidden in captured.err
+    assert names[0] not in captured.err and selector not in captured.err
+
+
+@pytest.mark.parametrize("error", [ValueError, LookupError])
+def test_redacted_driver_errors_do_not_become_validation_details(
+    error: type[Exception], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connection = Mock(dialect=PostgresDialect())
+    connection.execute.side_effect = error(f"Key columns not found in both tables: {MARKER}")
+    monkeypatch.setattr(cli, "connect", Mock(return_value=connection))
+    assert cli.main([*ARGS, "--redact", "-vv"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "whydiff: error: comparison failed" in captured.err
+    assert "Key columns" not in captured.err and "c4_private_" not in captured.err
+    assert "Traceback" not in captured.err
 
 
 @pytest.mark.parametrize("scheme", ["duckdb", "postgresql"])

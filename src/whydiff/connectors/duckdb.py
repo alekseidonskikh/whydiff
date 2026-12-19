@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from logging import ERROR, WARNING
 from pathlib import Path
 from shutil import rmtree
@@ -39,17 +39,23 @@ def _remove_spill(spill: Path, *, value_free: bool = False) -> bool:
 
 
 def _finalize_connection(connection: Any, spill: Path, *, value_free: bool) -> None:
+    failure = Event.DUCKDB_CLOSE_FAILED
     try:
+        value_free = value_free or redacting()
         connection.close()
-    except Exception as error:
-        if value_free or redacting():
-            log_event(log, WARNING, Event.DUCKDB_CLOSE_FAILED)
-        else:
+        failure = Event.SPILL_FAILED
+        _remove_spill(spill, value_free=value_free)
+    except BaseException as error:
+        if value_free:
+            # weakref would report an unhandled exception, including one raised while logging.
+            with suppress(BaseException):
+                log_event(log, WARNING, failure)
+        elif failure is Event.DUCKDB_CLOSE_FAILED and isinstance(error, Exception):
             log.warning(
                 "Could not close the managed DuckDB connection (%s).", redact_error(str(error))
             )
-    else:
-        _remove_spill(spill, value_free=value_free)
+        else:
+            raise
 
 
 class DuckDBConnector:

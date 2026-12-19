@@ -102,7 +102,7 @@ def test_redacted_duckdb_sql_failure_and_enum_metadata(
     assert main([*args, "--redact"]) == 0
     captured = capsys.readouterr()
     [mismatch] = json.loads(captured.out)["schema_diff"]["type_mismatches"]
-    assert mismatch["column"] == "payload" and mismatch["source_type"] == "other"
+    assert mismatch["column"] == "payload" and mismatch["source_type"] == "[redacted]"
     assert "c4_native_enum_literal" not in captured.out + captured.err
 
     args += ["--where", "cast('c4_duckdb_driver_literal' as integer) > 0"]

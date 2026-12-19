@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
+from whydiff._validation import InvalidInput, InvalidSchema
 from whydiff.model import TIMESTAMP_FAMILIES, Column, TypeFamily
 from whydiff.report.models import SchemaDiff, TypeMismatch
 
@@ -55,16 +56,19 @@ def _diagnosis_family(pair: _Pair) -> TypeFamily:
     return TypeFamily.OTHER
 
 
-def _resolve_name(name: str, aliases: Sequence[tuple[str, ...]]) -> int | None:
+def _resolve_name(name: str, aliases: Sequence[tuple[str, ...]], *, flag: str) -> int | None:
     """Resolve an exact name first, then an unambiguous case-insensitive alias."""
     matches = [i for i, names in enumerate(aliases) if name in names]
     if not matches:
         lname = name.lower()
         matches = [i for i, names in enumerate(aliases) if any(n.lower() == lname for n in names)]
     if len(matches) > 1:
-        raise LookupError(
+        candidates = sorted({n for i in matches for n in aliases[i] if n.lower() == name.lower()})
+        raise InvalidSchema(
             f"Column {name!r} matches several columns that differ only in case; "
-            "write the name with the exact case"
+            "write the name with the exact case",
+            summary=f"column selector is ambiguous ({flag}); use the exact case",
+            catalog_columns=candidates,
         )
     return matches[0] if matches else None
 
@@ -112,17 +116,23 @@ def _match_columns(
     excluded_ids: set[int] = set()
     unknown: list[str] = []
     for name in sorted(exclude):
-        index = _resolve_name(name, aliases)
+        index = _resolve_name(name, aliases, flag="--exclude")
         if index is None:
             unknown.append(name)
         else:
             excluded_ids.add(index)
     if unknown:
-        raise LookupError(f"Excluded columns not found in either table: {unknown}")
-    key_ids = [_resolve_name(name, aliases) for name in key]
+        raise InvalidSchema(
+            f"Excluded columns not found in either table: {unknown}",
+            summary="excluded columns not found in either table (--exclude)",
+        )
+    key_ids = [_resolve_name(name, aliases, flag="--key") for name in key]
     if excluded_ids.intersection(key_ids):
-        raise ValueError("Key columns cannot be excluded")
-    wanted_by_name = {name: _resolve_name(name, aliases) for name in wanted or ()}
+        raise InvalidInput(
+            "Key columns cannot be excluded",
+            summary="key columns cannot be excluded (--key, --exclude)",
+        )
+    wanted_by_name = {name: _resolve_name(name, aliases, flag="--columns") for name in wanted or ()}
     wanted_ids = set(wanted_by_name.values())
 
     pairs: list[_Pair] = []
@@ -135,9 +145,11 @@ def _match_columns(
             continue
         if ambiguous.intersection(aliases[i]):
             names = sorted(name for name in ambiguous if name.lower() == aliases[i][0].lower())
-            raise LookupError(
+            raise InvalidSchema(
                 f"Columns {names} cannot be paired unambiguously; "
-                "exclude them with --exclude or select other columns with --columns"
+                "exclude them with --exclude or select other columns with --columns",
+                summary="columns cannot be paired unambiguously (--exclude, --columns)",
+                catalog_columns=names,
             )
         if src is None:
             assert tgt is not None
@@ -164,12 +176,20 @@ def _match_columns(
         pairs.append(_Pair(src.name, s, t))
     missing_keys = [name for name, i in zip(key, key_ids, strict=True) if i not in paired_ids]
     if missing_keys:
-        raise LookupError(f"Key columns not found in both tables: {missing_keys}")
+        raise InvalidSchema(
+            f"Key columns not found in both tables: {missing_keys}",
+            summary="key columns not found in both tables (--key)",
+        )
     if len(set(key_ids)) != len(key_ids):
-        raise ValueError("Key columns must be distinct")
+        raise InvalidInput(
+            "Key columns must be distinct", summary="key columns must be distinct (--key)"
+        )
     missing = sorted(name for name, i in wanted_by_name.items() if i not in paired_ids)
     if missing:
-        raise LookupError(f"Columns not found in both tables: {missing}")
+        raise InvalidSchema(
+            f"Columns not found in both tables: {missing}",
+            summary="selected columns not found in both tables (--columns)",
+        )
     schema = SchemaDiff(
         compared_columns=[p.name for p in pairs],
         only_in_source=only_in_source,
@@ -193,7 +213,7 @@ def _prepare_schema(
     aliases = [(p.source.name, p.target.name) for p in all_pairs]
     keys: list[_Pair] = []
     for name in key:
-        index = _resolve_name(name, aliases)
+        index = _resolve_name(name, aliases, flag="--key")
         assert index is not None  # validated by _match_columns
         keys.append(all_pairs[index])
     key_names = {p.name for p in keys}

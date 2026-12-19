@@ -12,14 +12,15 @@ import os
 import re
 import sys
 import traceback
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
 from logging import DEBUG, WARNING
-from typing import NoReturn
+from typing import NoReturn, TypeVar, overload
 
 from pydantic import ValidationError
 
 from whydiff import __version__, defaults
+from whydiff._validation import InvalidInput, ValidationIssue
 from whydiff.connectors import SUPPORTED_SCHEMES, Connector, connect
 from whydiff.engine import diff_tables
 from whydiff.log import configure_logging, get_logger, log_event, printable, scoped_redacted_logging
@@ -28,7 +29,7 @@ from whydiff.normalize import NormalizationRules
 from whydiff.report import DiffResult, Status, render_text
 from whydiff.report.redacted import project_report
 from whydiff.report.text import _render_text
-from whydiff.security.output import redacting, value_free_output
+from whydiff.security.output import metadata, redacting, value_free_output
 from whydiff.security.redact import (
     credential_scope,
     redact_error,
@@ -64,6 +65,7 @@ _TLS_DIAGNOSTIC = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _LIBPQ_DOWNGRADE_ADVICE = "change sslmode to disable server certificate verification"
+_Namespace = TypeVar("_Namespace")
 
 
 def _clarify_libpq_advice(message: str) -> str:
@@ -79,9 +81,37 @@ class _ArgumentParser(argparse.ArgumentParser):
             super().error("invalid command-line arguments")
         super().error(printable(redact_error(message)))
 
+    @overload
+    def parse_known_args(
+        self, args: Iterable[str] | None = None, namespace: None = None
+    ) -> tuple[argparse.Namespace, list[str]]: ...
 
-class _ConnectionInputError(ValueError):
-    """A CLI connection input error with a message safe to display."""
+    @overload
+    def parse_known_args(
+        self, args: Iterable[str] | None, namespace: _Namespace
+    ) -> tuple[_Namespace, list[str]]: ...
+
+    @overload
+    def parse_known_args(self, *, namespace: _Namespace) -> tuple[_Namespace, list[str]]: ...
+
+    def parse_known_args(
+        self, args: Iterable[str] | None = None, namespace: _Namespace | None = None
+    ) -> tuple[argparse.Namespace | _Namespace, list[str]]:
+        try:
+            return super().parse_known_args(args, namespace)
+        except argparse.ArgumentError as exc:
+            if not redacting():
+                raise
+            # Use only labels declared by this parser. ArgumentError can quote the input value.
+            for action in self._actions:
+                options = action.option_strings
+                if options and exc.argument_name == "/".join(options):
+                    super().error(f"invalid command-line arguments ({options[-1]})")
+            self.error("")
+
+
+class _ConnectionInputError(InvalidInput):
+    """A connection rejected before reaching the database."""
 
 
 class _ParserExit(SystemExit):
@@ -89,13 +119,15 @@ class _ParserExit(SystemExit):
 
 
 def _parser() -> argparse.ArgumentParser:
+    # Keep top-level error() handling for stray arguments, even in redacted mode.
     parser = _ArgumentParser(
-        prog="whydiff", description="Diff tables across databases and explain why they differ."
+        prog="whydiff",
+        description="Diff tables across databases and explain why they differ.",
     )
     parser.add_argument("--version", action="version", version=f"whydiff {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    d = sub.add_parser("diff", help="compare two tables")
+    d = sub.add_parser("diff", help="compare two tables", exit_on_error=not redacting())
     d.add_argument("source", help="source database URI, e.g. postgresql://user@host/db")
     d.add_argument("source_table", help="table or schema.table")
     d.add_argument("target", help="target database URI, e.g. duckdb:///dev.duckdb")
@@ -297,10 +329,16 @@ def _open_connection(
     scheme, separator, _ = uri.partition("://")
     scheme = scheme.lower()
     if not separator:
-        raise _ConnectionInputError(f"Expected a connection URI for the {side} database.")
+        raise _ConnectionInputError(
+            f"Expected a connection URI for the {side} database.",
+            summary="expected a connection URI",
+        )
     if scheme not in SUPPORTED_SCHEMES:
         supported = ", ".join(f"{name}://" for name in SUPPORTED_SCHEMES)
-        raise _ConnectionInputError(f"Unsupported database scheme. Use one of {supported}.")
+        raise _ConnectionInputError(
+            f"Unsupported database scheme. Use one of {supported}.",
+            summary=f"unsupported database scheme; use one of {supported}",
+        )
     try:
         return connect(
             uri,
@@ -310,11 +348,13 @@ def _open_connection(
         )
     except PostgresConnectionInputError as exc:
         raise _ConnectionInputError(
-            f"Could not connect to the {side} PostgreSQL database. {exc}"
+            f"Could not connect to the {side} PostgreSQL database. {exc}",
+            summary="check the connection URI or DSN and PostgreSQL transport options",
         ) from None
     except PostgresDriverUnavailableError:
         raise _ConnectionInputError(
-            "Postgres support needs psycopg. Install 'whydiff[postgres]'."
+            "Postgres support needs psycopg. Install 'whydiff[postgres]'.",
+            summary="PostgreSQL support needs psycopg; install 'whydiff[postgres]'",
         ) from None
 
 
@@ -331,6 +371,11 @@ def _close_connection(connection: Connector) -> None:
 def _fail(message: str) -> int:
     print(f"whydiff: error: {message}", file=sys.stderr)
     return 2
+
+
+def _validation_failure(error: ValidationIssue) -> int:
+    columns = ", ".join(repr(metadata(name, strict=True)) for name in error.catalog_columns)
+    return _fail(f"{error.summary}: {columns}" if columns else error.summary)
 
 
 def _interrupted() -> int:
@@ -372,7 +417,21 @@ def _run(args: argparse.Namespace) -> int:
         )
     except ValidationError as exc:
         if redacting():
-            return _fail("invalid comparison options")
+            labels = {
+                ("timestamp_precision",): "--timestamp-precision",
+                ("decimal_scale",): "--decimal-scale",
+                ("float_digits",): "--float-digits",
+            }
+            flags = [
+                labels[entry["loc"]]
+                for entry in exc.errors(include_input=False, include_context=False)
+                if entry["loc"] in labels
+            ]
+            return _fail(
+                f"invalid comparison options ({', '.join(flags)})"
+                if flags
+                else "invalid comparison options"
+            )
         # the fields that can fail are named like their options, so the message names the flag
         for err in exc.errors():
             flag = "--" + str(err["loc"][0]).replace("_", "-")
@@ -439,10 +498,12 @@ def _run(args: argparse.Namespace) -> int:
         if connection_side is None:
             return _fail("comparison failed")
         scheme = source_scheme if connection_side == "source" else target_scheme
-        return _fail(_connection_error(connection_side, scheme))
+        return _fail(f"{_connection_error(connection_side, scheme)}: {exc.summary}")
     except Exception as exc:
         if redacting():
             if connection_side is None:
+                if isinstance(exc, ValidationIssue):
+                    return _validation_failure(exc)
                 return _fail("comparison failed")
             scheme = source_scheme if connection_side == "source" else target_scheme
             code = _fail(_connection_error(connection_side, scheme))
