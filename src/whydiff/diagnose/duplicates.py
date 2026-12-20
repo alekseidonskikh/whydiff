@@ -56,7 +56,7 @@ def _interval_columns(rows: Counter[Row], families: Sequence[TypeFamily], n_keys
     return False
 
 
-def _duplicate_key_diagnosis(
+def duplicate_key_diagnosis(
     groups: Mapping[Row, Row | Counter[Row]],
     names: Sequence[str],
     families: Sequence[TypeFamily],
@@ -96,7 +96,7 @@ def _duplicate_key_diagnosis(
     )
 
 
-def _duplicate_row_diagnoses(
+def duplicate_row_diagnoses(
     extra: Counter[Row], common: Sequence[Row], names: Sequence[str], n_keys: int, side: str
 ) -> list[Diagnosis]:
     count = extra.total()

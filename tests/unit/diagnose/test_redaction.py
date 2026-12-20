@@ -5,7 +5,7 @@ from collections.abc import Sequence
 
 from tests.unit.diagnose.helpers import NAMES, run, table, ts
 from whydiff.diagnose import Affected, Row, diagnose
-from whydiff.diagnose.duplicates import _duplicate_key_diagnosis, _duplicate_row_diagnoses
+from whydiff.diagnose.duplicates import duplicate_key_diagnosis, duplicate_row_diagnoses
 from whydiff.model import TypeFamily as F
 from whydiff.report.redacted import project_diagnosis
 from whydiff.security.output import DIAGNOSIS_MESSAGES, DIAGNOSIS_SCOPES
@@ -47,12 +47,12 @@ def test_redaction_supports_all_builtin_diagnoses() -> None:
 
     for side in ("source", "target"):
         rows: Counter[Row] = Counter({("1", "first", "a"): 1, ("1", "second", "b"): 1})
-        duplicate_key = _duplicate_key_diagnosis({("1",): rows}, NAMES, families, 1, side, 1)
+        duplicate_key = duplicate_key_diagnosis({("1",): rows}, NAMES, families, 1, side, 1)
         assert duplicate_key is not None
         findings.append(duplicate_key)
         extra: Counter[Row] = Counter({("1", "first", "a"): 10})
         common = [(str(i), f"other{i}", "z") for i in range(10)]
-        duplicates = _duplicate_row_diagnoses(extra, common, NAMES, 1, side)
+        duplicates = duplicate_row_diagnoses(extra, common, NAMES, 1, side)
         assert any(
             d.kind == "concentrated" and d.scope == f"{side} extra copies" for d in duplicates
         )

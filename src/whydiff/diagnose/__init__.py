@@ -20,8 +20,14 @@ A finding is reported only when it explains nearly all affected rows (see
 All of this is best effort. If a check can't read a value (``Infinity``, a year
 after 9999, anything else unexpected), it is skipped with a DEBUG log line and
 the diff goes on.
+
+The ``core`` module runs the checks, and ``common`` holds shared checks and
+helpers. ``numeric``, ``temporal``, and ``text`` look for patterns in changed
+values. ``concentration`` checks where differences cluster, and ``duplicates``
+diagnoses repeated keys and rows.
 """
 
-from whydiff.diagnose.core import Affected as Affected
-from whydiff.diagnose.core import diagnose as diagnose
-from whydiff.model import Row as Row
+from whydiff.diagnose.core import Affected, diagnose
+from whydiff.model import Row
+
+__all__ = ["Affected", "Row", "diagnose"]

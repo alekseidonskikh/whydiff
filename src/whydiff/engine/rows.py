@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from whydiff.diagnose import Affected
-from whydiff.diagnose.duplicates import _duplicate_key_diagnosis, _duplicate_row_diagnoses
+from whydiff.diagnose.duplicates import duplicate_key_diagnosis, duplicate_row_diagnoses
 from whydiff.model import Row, TypeFamily
 from whydiff.report.models import ColumnChange, DiffResult, RowSample
 
@@ -175,11 +175,11 @@ def _compare_rows(
         (src, "source", result.duplicate_keys_source),
         (tgt, "target", result.duplicate_keys_target),
     ):
-        finding = _duplicate_key_diagnosis(groups, names, families, n_keys, side, count)
+        finding = duplicate_key_diagnosis(groups, names, families, n_keys, side, count)
         if finding is not None:
             result.diagnoses.append(finding)
-    result.diagnoses.extend(_duplicate_row_diagnoses(extra_src, unchanged, names, n_keys, "source"))
-    result.diagnoses.extend(_duplicate_row_diagnoses(extra_tgt, unchanged, names, n_keys, "target"))
+    result.diagnoses.extend(duplicate_row_diagnoses(extra_src, unchanged, names, n_keys, "source"))
+    result.diagnoses.extend(duplicate_row_diagnoses(extra_tgt, unchanged, names, n_keys, "target"))
     result.column_changes = [
         ColumnChange(column=c, rows_changed=n) for c, n in per_column.most_common()
     ]
