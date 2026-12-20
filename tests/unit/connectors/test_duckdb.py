@@ -75,7 +75,6 @@ def test_managed_setup_fails_closed_and_keeps_icu_optional(
     problem: str, driver: Mock, caplog: pytest.LogCaptureFixture
 ) -> None:
     raw = Mock()
-    spill: Path
     settings: dict[str, object] = {
         "lock_configuration": problem == "locked",
         "enable_external_access": True,
@@ -84,7 +83,6 @@ def test_managed_setup_fails_closed_and_keeps_icu_optional(
     }
 
     def open_raw(database: str, *, read_only: bool, config: dict[str, str]) -> Mock:
-        nonlocal spill
         assert database == ":memory:" and not read_only
         spill = Path(config["temp_directory"])
         assert spill.is_dir()
@@ -140,6 +138,9 @@ def test_managed_setup_fails_closed_and_keeps_icu_optional(
             "set lock_configuration = true"
         )
     raw.close.assert_called_once_with()
+    open_call = driver.call_args
+    assert open_call is not None
+    spill = Path(open_call.kwargs["config"]["temp_directory"])
     assert not spill.exists()
 
 
@@ -424,11 +425,11 @@ def test_deferred_finalizer_does_not_report_unraisable_errors(
     unraisable = Mock()
     monkeypatch.setattr(sys, "unraisablehook", unraisable)
     diagnostic = f"{secret}: {spill}"
+    handle = Mock(side_effect=error(diagnostic))
     if stage == "spill":
         remove.side_effect = error(diagnostic)
     elif stage == "warning":
         raw.close.side_effect = OSError(diagnostic)
-        handle = Mock(side_effect=error(diagnostic))
         monkeypatch.setattr(managed.log, "handle", handle)
     else:
         raw.close.side_effect = error(diagnostic)

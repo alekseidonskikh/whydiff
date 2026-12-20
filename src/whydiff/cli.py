@@ -98,6 +98,8 @@ class _ArgumentParser(argparse.ArgumentParser):
         self, args: Iterable[str] | None = None, namespace: _Namespace | None = None
     ) -> tuple[argparse.Namespace | _Namespace, list[str]]:
         try:
+            if namespace is None:
+                return super().parse_known_args(args)
             return super().parse_known_args(args, namespace)
         except argparse.ArgumentError as exc:
             if not redacting():
@@ -417,7 +419,7 @@ def _run(args: argparse.Namespace) -> int:
         )
     except ValidationError as exc:
         if redacting():
-            labels = {
+            labels: dict[tuple[int | str, ...], str] = {
                 ("timestamp_precision",): "--timestamp-precision",
                 ("decimal_scale",): "--decimal-scale",
                 ("float_digits",): "--float-digits",

@@ -106,7 +106,9 @@ class _RedactedHandler(logging.StreamHandler[TextIO]):
                     return
             elif type(field) is not rule:
                 return
-            safe.append(metadata(field) if rule is str else field)
+            elif type(field) is str:
+                field = metadata(field)
+            safe.append(field)
         clean = copy(record)
         clean.levelname = self._LEVELS.get(clean.levelno, "LOG")
         clean.msg = template.format(*safe)
