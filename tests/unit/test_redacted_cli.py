@@ -744,7 +744,7 @@ def test_redacted_logging_failure_has_no_fallback(capsys: pytest.CaptureFixture[
 def test_best_effort_diagnosis_error_is_a_safe_event(
     result: DiffResult, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from whydiff.diagnose import _safe, _try
+    from whydiff.diagnose.core import _safe, _try
 
     failure = Mock(side_effect=RuntimeError(MARKER))
 

@@ -14,7 +14,7 @@ help: ## show this help
 	@awk -F ':.*## ' '/^[a-z-]+:.*## / {printf "  make %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 setup: ## create .venv with all dev dependencies, and .env if missing
-	uv sync --group dev
+	uv sync --locked --group dev
 	@test -f .env || (cp .env.example .env && echo "created .env from .env.example")
 
 up: ## start Postgres and wait until it is healthy
@@ -34,30 +34,30 @@ psql: ## open psql in the demo database
 	docker compose exec postgres psql -U whydiff -d whydiff
 
 test: ## run all tests, including Postgres (needs `make up`)
-	uv run pytest
+	uv run --locked pytest
 
 test-fast: ## run tests without Postgres
-	WHYDIFF_TEST_PG_URI= uv run pytest -m "not postgres"
+	WHYDIFF_TEST_PG_URI= uv run --locked pytest -m "not postgres"
 
 lint: ## Ruff, mypy and Pyright, as in CI
-	uv run ruff check src tests examples
-	uv run ruff format --check src tests examples
-	uv run mypy
-	uv run pyright
+	uv run --locked ruff check src tests examples
+	uv run --locked ruff format --check src tests examples
+	uv run --locked mypy
+	uv run --locked pyright
 
 fmt: ## format code and fix lint issues
-	uv run ruff format src tests examples
-	uv run ruff check --fix src tests examples
+	uv run --locked ruff format src tests examples
+	uv run --locked ruff check --fix src tests examples
 
 demo: ## diff the demo tables; pass flags with ARGS, e.g. make demo ARGS=-v
-	-uv run whydiff diff "$(WHYDIFF_PG_URI)" public.orders "$(WHYDIFF_PG_URI)" public.orders_v2 \
+	-uv run --locked whydiff diff "$(WHYDIFF_PG_URI)" public.orders "$(WHYDIFF_PG_URI)" public.orders_v2 \
 		--key id --allow-insecure-source --allow-insecure-target $(ARGS)
 
 demo-api: ## the same diff from Python (examples/demo.py), with logging
-	-uv run python examples/demo.py --allow-insecure-transport $(ARGS)
+	-uv run --locked python examples/demo.py --allow-insecure-transport $(ARGS)
 
 demo-duckdb: ## compare two tables in a temporary DuckDB database
-	@uv run python examples/demo_duckdb.py duckdb $(ARGS)
+	@uv run --locked python examples/demo_duckdb.py duckdb $(ARGS)
 
 demo-cross-db: ## compare the local PostgreSQL demo with DuckDB (needs make up)
-	@uv run python examples/demo_duckdb.py postgres $(ARGS)
+	@uv run --locked python examples/demo_duckdb.py postgres $(ARGS)
