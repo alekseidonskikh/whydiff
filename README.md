@@ -482,6 +482,7 @@ Run `make lint` locally for the same static checks as CI. Pyright checks
 `src`, `tests`, and `examples` in standard mode against Python 3.11. The
 `pyright[nodejs]` dev dependency installs Node.js from `uv.lock` on platforms
 with a supported wheel.
+Make targets that use uv require the committed lockfile to be up to date.
 
 Tests are organized by responsibility:
 
