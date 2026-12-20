@@ -361,15 +361,26 @@ def test_redaction_preflight_matches_argparse_abbreviations(
     capsys.readouterr()
 
 
+@pytest.mark.parametrize(
+    ("flag", "canonical_flag"),
+    [
+        ("--max-r", "--max-rows"),
+        ("--samples", "--samples"),
+        ("--decimal-scale", "--decimal-scale"),
+    ],
+)
 def test_redacted_argparse_shows_declared_flag_without_invalid_value(
+    flag: str,
+    canonical_flag: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     with pytest.raises(SystemExit) as exc:
-        cli.main([*ARGS, "--redact", "--max-r", MARKER])
+        cli.main([*ARGS, "--redact", flag, MARKER])
     assert exc.value.code == 2
     captured = capsys.readouterr()
-    assert "invalid command-line arguments (--max-rows)" in captured.err
-    assert "c4_private_" not in captured.err
+    assert captured.out == ""
+    assert f"invalid command-line arguments ({canonical_flag})" in captured.err
+    assert "c4_private_" not in captured.err and "Traceback" not in captured.err
 
 
 @pytest.mark.parametrize("position", ["before", "after", "literal"])

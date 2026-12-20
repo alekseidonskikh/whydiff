@@ -255,7 +255,9 @@ When ICU loads, the session uses UTC. If ICU is unavailable, comparisons of
 time-zone-aware timestamps fail with the load and fallback diagnostics.
 DuckDB can spill to a private temporary directory that whydiff creates and
 removes after closing the managed connection. If a managed connector is left
-open, it also attempts cleanup when Python collects it.
+open, it also attempts cleanup when Python collects it. Failures during that
+cleanup use fixed warnings in both output modes and omit exception details
+and paths.
 DuckDB can still allow SQL access to the spill directory and the database's own
 files. Arbitrary external files and URLs are outside those exceptions. Use
 trusted database files and filters. These settings are not a sandbox for
