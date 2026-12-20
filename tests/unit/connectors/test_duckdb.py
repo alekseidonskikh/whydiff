@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from gc import collect
 from pathlib import Path
 from shutil import rmtree
@@ -387,8 +387,10 @@ def test_deferred_duckdb_finalizer_keeps_redaction(
 @pytest.mark.parametrize(
     ("stage", "error", "warning"),
     [
+        ("close", OSError, "Could not close the managed DuckDB connection."),
         ("close", KeyboardInterrupt, "Could not close the managed DuckDB connection."),
         ("close", SystemExit, "Could not close the managed DuckDB connection."),
+        ("spill", OSError, "Could not remove the private DuckDB spill directory."),
         ("spill", RuntimeError, "Could not remove the private DuckDB spill directory."),
         ("spill", SystemExit, "Could not remove the private DuckDB spill directory."),
         ("warning", KeyboardInterrupt, ""),
@@ -406,37 +408,48 @@ def test_deferred_finalizer_does_not_report_unraisable_errors(
     from whydiff.connectors import duckdb as managed
     from whydiff.log import configure_logging
     from whydiff.security.output import value_free_output
+    from whydiff.security.redact import credential_scope
 
-    if redacted:
-        with value_free_output():
-            conn = DuckDBConnector()
-    else:
+    secret = "c5_finalizer_synthetic_secret"
+    mode = value_free_output() if redacted else nullcontext()
+    with credential_scope([], password=secret), mode:
         conn = DuckDBConnector()
     spill = Path(managed_driver.call_args.kwargs["config"]["temp_directory"])
     raw = managed_driver.return_value
+    cleanup = Mock()
+    remove = Mock()
+    cleanup.attach_mock(raw.close, "close")
+    cleanup.attach_mock(remove, "rmtree")
+    monkeypatch.setattr(managed, "rmtree", remove)
     unraisable = Mock()
     monkeypatch.setattr(sys, "unraisablehook", unraisable)
+    diagnostic = f"{secret}: {spill}"
     if stage == "spill":
-        monkeypatch.setattr(managed, "rmtree", Mock(side_effect=error("c4_finalizer_secret")))
+        remove.side_effect = error(diagnostic)
     elif stage == "warning":
-        raw.close.side_effect = OSError("c4_finalizer_secret")
-        module, attr = (managed, "log_event") if redacted else (managed.log, "warning")
-        monkeypatch.setattr(module, attr, Mock(side_effect=error("c4_finalizer_secret")))
+        raw.close.side_effect = OSError(diagnostic)
+        handle = Mock(side_effect=error(diagnostic))
+        monkeypatch.setattr(managed.log, "handle", handle)
     else:
-        raw.close.side_effect = error("c4_finalizer_secret")
+        raw.close.side_effect = error(diagnostic)
     configure_logging()
     try:
         del conn
         collect()
-        raw.close.assert_called_once_with()
+        assert cleanup.mock_calls == (
+            [call.close(), call.rmtree(spill)] if stage == "spill" else [call.close()]
+        )
         unraisable.assert_not_called()
+        assert spill.is_dir()
         captured = capsys.readouterr()
         assert captured.out == ""
         if warning:
-            assert f"WARNING {warning}" in captured.err
+            assert captured.err.endswith(f"WARNING {warning}\n")
         else:
+            handle.assert_called_once()
             assert captured.err == ""
-        assert "c4_finalizer_secret" not in captured.err and "Traceback" not in captured.err
+        assert secret not in captured.err and str(spill) not in captured.err
+        assert "Traceback" not in captured.err
     finally:
         raw.close.side_effect = None
         raw.close()

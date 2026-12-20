@@ -21,13 +21,13 @@ from whydiff.security.redact import redact_error
 log = get_logger("connect")
 
 
-def _remove_spill(spill: Path, *, value_free: bool = False) -> bool:
+def _remove_spill(spill: Path, *, fixed_warning: bool = False) -> bool:
     try:
         rmtree(spill)
     except OSError as error:
         if isinstance(error, FileNotFoundError) and error.filename == str(spill):
             return True
-        if value_free or redacting():
+        if fixed_warning or redacting():
             log_event(log, WARNING, Event.SPILL_FAILED)
         else:
             log.warning(
@@ -38,26 +38,16 @@ def _remove_spill(spill: Path, *, value_free: bool = False) -> bool:
     return True
 
 
-def _finalize_connection(connection: Any, spill: Path, *, value_free: bool) -> None:
+def _finalize_connection(connection: Any, spill: Path) -> None:
     failure = Event.DUCKDB_CLOSE_FAILED
     try:
-        value_free = value_free or redacting()
         connection.close()
         failure = Event.SPILL_FAILED
-        _remove_spill(spill, value_free=value_free)
-    except BaseException as error:
+        _remove_spill(spill, fixed_warning=True)
+    except BaseException:
         # A weakref callback cannot propagate a cleanup failure, even if logging also fails.
         with suppress(BaseException):
-            if (
-                not value_free
-                and failure is Event.DUCKDB_CLOSE_FAILED
-                and isinstance(error, Exception)
-            ):
-                log.warning(
-                    "Could not close the managed DuckDB connection (%s).", redact_error(str(error))
-                )
-            else:
-                log_event(log, WARNING, failure)
+            log_event(log, WARNING, failure)
 
 
 class DuckDBConnector:
@@ -122,10 +112,8 @@ class DuckDBConnector:
             raise
         self._temp_directory = spill
         # Hold the raw handle, not the wrapper, so GC can close it before removing its spill.
-        # Finalization can run after the CLI has restored its output policy.
-        self._finalizer = finalize(
-            self, _finalize_connection, self._conn, spill, value_free=redacting()
-        )
+        # Fixed cleanup warnings stay safe after the CLI credential scope has ended.
+        self._finalizer = finalize(self, _finalize_connection, self._conn, spill)
         try:
             self._set_up(duckdb.Error, spill, Path(path) if read_only else None)
         except BaseException as error:

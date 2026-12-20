@@ -39,6 +39,8 @@ def test_duckdb_connector_has_no_external_access(tmp_path: Path) -> None:
         assert conn.execute("select current_setting('enable_external_access')")[0][0] is False
         with pytest.raises(Exception, match=r"(?i)disabled"):
             conn.execute(f"select * from read_text('{other}')")
+        with pytest.raises(Exception, match=r"(?i)disabled"):
+            conn.execute("select * from read_text('http://127.0.0.1:1/external.txt')")
         with pytest.raises(Exception, match=r"(?i)locked"):
             conn.execute("set enable_external_access = true")
     finally:
