@@ -80,7 +80,13 @@ def log_event(logger: logging.Logger, level: int, event: Event, *fields: object)
         logger.log(level, event.value[0].format(*fields))
 
 
-class _RedactedHandler(logging.StreamHandler[TextIO]):
+class _SafeStreamHandler(logging.StreamHandler[TextIO]):
+    def handleError(self, record: logging.LogRecord) -> None:
+        # The default diagnostic can expose the record and active exception chain on stderr.
+        pass
+
+
+class _RedactedHandler(_SafeStreamHandler):
     _LEVELS: ClassVar[dict[int, str]] = {
         logging.DEBUG: "DEBUG",
         logging.INFO: "INFO",
@@ -115,10 +121,6 @@ class _RedactedHandler(logging.StreamHandler[TextIO]):
         clean.args = ()
         clean.exc_info = clean.exc_text = clean.stack_info = None
         super().emit(clean)
-
-    def handleError(self, record: logging.LogRecord) -> None:
-        # The default diagnostic can print the record and caller stack to stderr.
-        pass
 
 
 @contextmanager
@@ -156,7 +158,7 @@ def configure_logging(verbosity: int = 0, *, stream: TextIO | None = None) -> No
     handler = (
         _RedactedHandler(stream or sys.stderr)
         if value_free
-        else logging.StreamHandler(stream or sys.stderr)
+        else _SafeStreamHandler(stream or sys.stderr)
     )
     formatter = logging.Formatter if value_free else _SafeFormatter
     handler.setFormatter(

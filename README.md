@@ -226,6 +226,9 @@ by servers, drivers or other software are outside this boundary. Filters
 remain trusted SQL. Python applications receive the full `DiffResult` and
 manage their own logging, error handling and serialization.
 
+In both output modes, a failure to write or flush a log record can drop that
+record. whydiff's handlers omit Python logging's fallback traceback.
+
 ### DuckDB connections
 
 `connect("duckdb://...")` and `DuckDBConnector(path)` open and own a connection.

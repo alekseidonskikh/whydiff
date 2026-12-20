@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from gc import collect
+from io import StringIO
 from pathlib import Path
 from shutil import rmtree
 from threading import Event
@@ -467,3 +469,100 @@ def test_redacted_explicit_close_still_propagates_interrupt(managed_driver: Mock
         with pytest.raises(KeyboardInterrupt) as caught:
             conn.close()
         assert caught.value is interrupt
+
+
+class _FailOnceStream(StringIO):
+    def __init__(self, operation: str) -> None:
+        super().__init__()
+        self.operation = operation
+        self.writes = 0
+        self.flushes = 0
+
+    def write(self, text: str) -> int:
+        self.writes += 1
+        if self.operation == "write" and self.writes == 1:
+            raise OSError("synthetic log write failure")
+        return super().write(text)
+
+    def flush(self) -> None:
+        self.flushes += 1
+        if self.operation == "flush" and self.flushes == 1:
+            raise OSError("synthetic log flush failure")
+        super().flush()
+
+
+@pytest.mark.parametrize("mode", ["normal", "redacted", "restored"])
+@pytest.mark.parametrize("stage", ["close", "spill"])
+@pytest.mark.parametrize("operation", ["write", "flush"])
+def test_deferred_finalizer_keeps_failed_log_writes_private(
+    mode: str, stage: str, operation: str, managed_driver: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from whydiff.connectors import duckdb as managed
+    from whydiff.log import configure_logging, log_event, scoped_redacted_logging
+    from whydiff.log_events import Event as LogEvent
+    from whydiff.security.output import value_free_output
+    from whydiff.security.redact import credential_scope
+
+    secret = "c5_logging_failure_synthetic_password"
+    stream = _FailOnceStream(operation)
+    unraisable = Mock()
+    monkeypatch.setattr(sys, "stderr", stream)
+    monkeypatch.setattr(sys, "unraisablehook", unraisable)
+    assert logging.raiseExceptions
+    configure_logging()
+
+    with ExitStack() as logging_scope:
+        if mode != "normal":
+            logging_scope.enter_context(value_free_output())
+            logging_scope.enter_context(scoped_redacted_logging())
+        with credential_scope([], password=secret):
+            conn = DuckDBConnector()
+        if mode == "restored":
+            logging_scope.close()
+
+        spill = Path(managed_driver.call_args.kwargs["config"]["temp_directory"])
+        raw = managed_driver.return_value
+        diagnostic = OSError(f"{secret}: {spill}")
+        remove = Mock()
+        cleanup = Mock()
+        cleanup.attach_mock(raw.close, "close")
+        cleanup.attach_mock(remove, "rmtree")
+        monkeypatch.setattr(managed, "rmtree", remove)
+        if stage == "spill":
+            remove.side_effect = diagnostic
+            warning = "Could not remove the private DuckDB spill directory."
+        else:
+            raw.close.side_effect = diagnostic
+            warning = "Could not close the managed DuckDB connection."
+
+        try:
+            del conn
+            collect()
+            emitted = stream.getvalue()
+            assert secret not in emitted and str(spill) not in emitted
+            assert "Traceback" not in emitted and "--- Logging error ---" not in emitted
+            assert cleanup.mock_calls == (
+                [call.close(), call.rmtree(spill)] if stage == "spill" else [call.close()]
+            )
+            assert stream.writes == 1
+            assert stream.flushes == (1 if operation == "flush" else 0)
+            if operation == "flush":
+                assert emitted.endswith(f"WARNING {warning}\n")
+            else:
+                assert emitted == ""
+            unraisable.assert_not_called()
+
+            log_event(managed.log, logging.WARNING, LogEvent.DUCKDB_ROLLBACK_FAILED)
+            assert stream.writes == 2
+            assert (
+                stream.getvalue()
+                .removeprefix(emitted)
+                .endswith(
+                    "WARNING DuckDB snapshot rollback failed. The managed connection is unusable.\n"
+                )
+            )
+            assert logging.raiseExceptions
+        finally:
+            raw.close.side_effect = None
+            raw.close()
+            rmtree(spill)
