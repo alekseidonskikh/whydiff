@@ -50,7 +50,5 @@ jobs:
           "$WHYDIFF_TEST_PG_BIN/initdb" --version
           "$WHYDIFF_TEST_PG_BIN/pg_ctl" --version
           openssl version
-      - run: uv run ruff check src tests examples
-      - run: uv run ruff format --check src tests examples
-      - run: uv run mypy
+      - run: make lint
       - run: uv run pytest -q

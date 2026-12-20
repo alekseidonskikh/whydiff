@@ -39,10 +39,11 @@ test: ## run all tests, including Postgres (needs `make up`)
 test-fast: ## run tests without Postgres
 	WHYDIFF_TEST_PG_URI= uv run pytest -m "not postgres"
 
-lint: ## ruff, formatting check and mypy, as in CI
+lint: ## Ruff, mypy and Pyright, as in CI
 	uv run ruff check src tests examples
 	uv run ruff format --check src tests examples
 	uv run mypy
+	uv run pyright
 
 fmt: ## format code and fix lint issues
 	uv run ruff format src tests examples

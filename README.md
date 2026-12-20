@@ -474,9 +474,14 @@ make demo       # diff the demo tables orders and orders_v2
 make demo-api   # same diff through the Python API
 make demo-duckdb    # small DuckDB-only diff in a temporary file
 make demo-cross-db  # small PostgreSQL-to-DuckDB diff (needs make up)
-make lint       # Ruff lint and format checks, mypy
+make lint       # Ruff lint and format checks, strict mypy, Pyright
 make            # list all targets
 ```
+
+Run `make lint` locally for the same static checks as CI. Pyright checks
+`src`, `tests`, and `examples` in standard mode against Python 3.11. The
+`pyright[nodejs]` dev dependency installs Node.js from `uv.lock` on platforms
+with a supported wheel.
 
 Tests are organized by responsibility:
 
