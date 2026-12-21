@@ -11,7 +11,7 @@ from whydiff._validation import InvalidSchema
 from whydiff.dialects.base import Dialect
 from whydiff.log import get_logger, log_event, shorten_sql
 from whydiff.log_events import Event
-from whydiff.model import Column, TableRef
+from whydiff.model import CatalogColumn, Column, TableRef
 from whydiff.security.output import redacting
 
 log = get_logger("sql")
@@ -88,7 +88,11 @@ def resolve_table(conn: Connector, table: TableRef, label: str = "table") -> Tab
     table created as ``"Orders"``. An exact match wins; otherwise the name must
     match exactly one table ignoring case.
     """
-    rows = run_query(conn, conn.dialect.tables_query(table), label)
+    return _resolve_table(conn, table, conn.dialect.tables_query(table), label)
+
+
+def _resolve_table(conn: Connector, table: TableRef, sql: str, label: str) -> TableRef:
+    rows = run_query(conn, sql, label)
     found = sorted({(str(r[0]), str(r[1])) for r in rows})
     schema = table.schema or conn.dialect.default_schema
     if not found or (schema, table.name) in found:
@@ -112,3 +116,16 @@ def get_columns(conn: Connector, table: TableRef, label: str = "columns") -> lis
             summary="table not found or has no columns",
         )
     return [conn.dialect.column_from_row(str(r[0]), str(r[1]), r[2]) for r in rows]
+
+
+def get_catalog_columns(conn: Connector, table: TableRef) -> tuple[TableRef, list[CatalogColumn]]:
+    """Resolve and read native metadata without changing the legacy diff path."""
+    dialect = conn.dialect
+    resolved = _resolve_table(conn, table, dialect.catalog_tables_query(table), "catalog table")
+    rows = run_query(conn, dialect.catalog_columns_query(resolved), "catalog columns")
+    if not rows:
+        raise InvalidSchema(
+            f"Table {table} not found or has no readable columns",
+            summary="table not found or has no readable columns",
+        )
+    return resolved, dialect.catalog_columns_from_rows(rows)
