@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from whydiff.constants import FLOAT32_PRECISION, FLOAT64_PRECISION
+from whydiff.dialects import postgres_catalog
 from whydiff.dialects.base import Dialect
-from whydiff.model import Column, TypeFamily
+from whydiff.model import CatalogColumn, Column, TableRef, TypeFamily
 from whydiff.normalize.rules import NormalizationRules
 
 _INTEGER = {"smallint", "integer", "bigint", "int2", "int4", "int8"}
@@ -27,6 +30,19 @@ class PostgresDialect(Dialect):
         # The connector checks the database and may switch to ICU_LOWER, or set
         # None when no Unicode-aware lower() is available.
         self.lower_template: str | None = "lower({})"
+
+    def catalog_tables_query(self, table: TableRef) -> str:
+        return postgres_catalog.tables_query(
+            self.literal(table.schema or self.default_schema), self.literal(table.name)
+        )
+
+    def catalog_columns_query(self, table: TableRef) -> str:
+        return postgres_catalog.columns_query(
+            self.literal(table.schema or self.default_schema), self.literal(table.name)
+        )
+
+    def catalog_columns_from_rows(self, rows: Sequence[Sequence[object]]) -> list[CatalogColumn]:
+        return postgres_catalog.columns_from_rows(rows)
 
     def classify(self, data_type: str) -> TypeFamily:
         t = data_type.lower()

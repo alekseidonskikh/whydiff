@@ -16,7 +16,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
 from whydiff.constants import FLOAT32_PRECISION, FLOAT64_PRECISION, LENGTH_SEPARATOR, NULL_TOKEN
-from whydiff.model import Column, TableRef, TypeFamily
+from whydiff.model import CatalogColumn, Column, TableRef, TypeFamily
 from whydiff.normalize.rules import NormalizationRules
 
 
@@ -124,6 +124,15 @@ class Dialect(ABC):
         return Column(
             name=name, native_type=data_type, family=family, scale=declared, precision=precision
         )
+
+    def catalog_tables_query(self, table: TableRef) -> str:
+        return self.tables_query(table)
+
+    def catalog_columns_query(self, table: TableRef) -> str:
+        raise NotImplementedError("This dialect does not provide a native type catalog")
+
+    def catalog_columns_from_rows(self, rows: Sequence[Sequence[object]]) -> list[CatalogColumn]:
+        raise NotImplementedError("This dialect does not provide a native type catalog")
 
     @abstractmethod
     def classify(self, data_type: str) -> TypeFamily: ...

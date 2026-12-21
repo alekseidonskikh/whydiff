@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 
 from whydiff.constants import FLOAT32_PRECISION, FLOAT64_PRECISION
+from whydiff.dialects import duckdb_catalog
 from whydiff.dialects.base import Dialect
-from whydiff.model import Column, TypeFamily
+from whydiff.model import CatalogColumn, Column, TableRef, TypeFamily
 from whydiff.normalize.rules import NormalizationRules
 
 _INTEGER = {
@@ -28,6 +30,34 @@ class DuckDBDialect(Dialect):
         # Set by the connector when the icu extension, which has the time zone
         # functions, could not be loaded.
         self.icu_error: str | None = None
+
+    def catalog_tables_query(self, table: TableRef) -> str:
+        schema = self.literal(table.schema or self.default_schema)
+        name = self.literal(table.name)
+        return f"""
+            select table_schema, table_name from information_schema.tables
+            where table_catalog in ('temp', current_database())
+              and lower(table_schema) = lower({schema}) and lower(table_name) = lower({name})
+            qualify dense_rank() over (
+                partition by lower(table_schema), lower(table_name)
+                order by (table_catalog = 'temp') desc
+            ) = 1
+        """
+
+    def catalog_columns_query(self, table: TableRef) -> str:
+        schema = self.literal(table.schema or self.default_schema)
+        name = self.literal(table.name)
+        return f"""
+            select column_name, data_type, numeric_precision, numeric_scale
+            from information_schema.columns
+            where table_catalog in ('temp', current_database())
+              and table_schema = {schema} and table_name = {name}
+            qualify dense_rank() over (order by (table_catalog = 'temp') desc) = 1
+            order by ordinal_position
+        """
+
+    def catalog_columns_from_rows(self, rows: Sequence[Sequence[object]]) -> list[CatalogColumn]:
+        return duckdb_catalog.columns_from_rows(rows)
 
     def classify(self, data_type: str) -> TypeFamily:
         t = data_type.lower()
