@@ -99,7 +99,7 @@ class _TypeParser:
         end = self.tokens[self.index - 1].end()
         return NativeType("duckdb", self.descriptor[start:end])
 
-    def _base(self, first: int, depth: int) -> TypeSpec:
+    def _base(self, first: int, depth: int) -> tuple[TypeSpec, int]:
         parts = [self._word()]
         while _WORD.fullmatch(self._peek()):
             parts.append(self._word())
@@ -111,71 +111,76 @@ class _TypeParser:
             self._expect(",")
             scale = self._integer(0, precision)
             self._expect(")")
-            return TypeSpec(
-                TypeFamily.DECIMAL, self._native(first), DecimalParams(precision, scale)
-            )
+            params = DecimalParams(precision, scale)
+            return TypeSpec(TypeFamily.DECIMAL, self._native(first), params), 1
         if name in {"VARCHAR", "TEXT", "STRING", "CHAR", "CHARACTER VARYING"}:
             length = None
             if self._eat("("):
                 length = self._integer(1, 2**31 - 1)
                 self._expect(")")
-            return TypeSpec(TypeFamily.TEXT, self._native(first), TextParams(length))
+            return TypeSpec(TypeFamily.TEXT, self._native(first), TextParams(length)), 1
         if name == "ENUM":
             self._expect("(")
             labels = [self._quoted("'")]
             while self._eat(","):
                 labels.append(self._quoted("'"))
             self._expect(")")
-            return TypeSpec(NativeFamily.ENUM, self._native(first), EnumParams(tuple(labels)))
+            return TypeSpec(NativeFamily.ENUM, self._native(first), EnumParams(tuple(labels))), 1
         if name == "MAP":
             self._expect("(")
-            key = self.parse_type(depth + 1)
+            key, key_height = self.parse_type(depth + 1)
             self._expect(",")
-            value = self.parse_type(depth + 1)
+            value, value_height = self.parse_type(depth + 1)
             self._expect(")")
-            return TypeSpec(NativeFamily.MAP, self._native(first), MapParams(key, value))
+            spec = TypeSpec(NativeFamily.MAP, self._native(first), MapParams(key, value))
+            return spec, 1 + max(key_height, value_height)
         if name in {"STRUCT", "UNION"}:
             self._expect("(")
             fields = []
+            height = 1
             while True:
                 field = self._quoted('"') if self._peek().startswith('"') else self._word()
-                fields.append((field, self.parse_type(depth + 1)))
+                child, child_height = self.parse_type(depth + 1)
+                fields.append((field, child))
+                height = max(height, 1 + child_height)
                 if not self._eat(","):
                     break
             self._expect(")")
             if name == "STRUCT":
-                return TypeSpec(
+                spec = TypeSpec(
                     NativeFamily.STRUCT, self._native(first), StructParams(tuple(fields))
                 )
-            return TypeSpec(TypeFamily.OTHER, self._native(first))
+                return spec, height
+            return TypeSpec(TypeFamily.OTHER, self._native(first)), height
 
         native = self._native(first)
         if name in _INTEGERS:
-            return TypeSpec(TypeFamily.INTEGER, native, _INTEGERS[name])
+            return TypeSpec(TypeFamily.INTEGER, native, _INTEGERS[name]), 1
         if name in _FLOATS:
-            return TypeSpec(TypeFamily.FLOAT, native, FloatParams(_FLOATS[name]))
+            return TypeSpec(TypeFamily.FLOAT, native, FloatParams(_FLOATS[name])), 1
         if name in _TIMESTAMPS:
-            return TypeSpec(TypeFamily.TIMESTAMP, native, TemporalParams(_TIMESTAMPS[name]))
+            return TypeSpec(TypeFamily.TIMESTAMP, native, TemporalParams(_TIMESTAMPS[name])), 1
         if name in {"TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"}:
-            return TypeSpec(TypeFamily.TIMESTAMPTZ, native, TemporalParams(6))
-        return TypeSpec(_SIMPLE.get(name, TypeFamily.OTHER), native)
+            return TypeSpec(TypeFamily.TIMESTAMPTZ, native, TemporalParams(6)), 1
+        return TypeSpec(_SIMPLE.get(name, TypeFamily.OTHER), native), 1
 
-    def parse_type(self, depth: int = 0) -> TypeSpec:
+    def parse_type(self, depth: int = 0) -> tuple[TypeSpec, int]:
         if depth >= _MAX_NESTING:
             raise ValueError("Type nesting limit exceeded")
         first = self.index
-        spec = self._base(first, depth)
+        spec, height = self._base(first, depth)
         while self._eat("["):
-            depth += 1
-            if depth >= _MAX_NESTING:
+            # A suffix wraps the whole subtree, including already parsed children.
+            height += 1
+            if depth + height > _MAX_NESTING:
                 raise ValueError("Type nesting limit exceeded")
             length = None if self._peek() == "]" else self._integer(1, 100_000)
             self._expect("]")
             spec = TypeSpec(NativeFamily.ARRAY, self._native(first), ArrayParams(spec, length))
-        return spec
+        return spec, height
 
     def parse(self) -> TypeSpec:
-        spec = self.parse_type()
+        spec, _ = self.parse_type()
         if self._peek():
             raise ValueError("Unexpected token after type descriptor")
         return spec
@@ -190,6 +195,8 @@ def parse_type(
         spec = _TypeParser(descriptor).parse()
     except ValueError:
         return TypeSpec(TypeFamily.OTHER, native, issue="invalid_type_descriptor")
+    # These catalog fields describe only a top-level DECIMAL. Nested DECIMAL
+    # parameters come from their descriptors.
     if isinstance(spec.params, DecimalParams) and (
         (numeric_precision is not None and numeric_precision != spec.params.precision)
         or (numeric_scale is not None and numeric_scale != spec.params.scale)

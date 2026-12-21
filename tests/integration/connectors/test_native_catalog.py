@@ -6,9 +6,10 @@ from collections.abc import Generator
 import pytest
 
 from tests.backends import DuckDBBackend, PsycopgBackend, unique_name
-from whydiff.connectors.base import get_catalog_columns, get_columns
+from whydiff.connectors.base import Connector, get_catalog_columns, get_columns, resolve_table
 from whydiff.model import (
     ArrayParams,
+    CatalogColumn,
     Column,
     DecimalParams,
     EnumParams,
@@ -75,7 +76,8 @@ def test_postgres_catalog_reads_native_types(postgres_catalog: PsycopgBackend) -
         "identifier",
         "payload",
     ]
-    types = {c.name: c.type_spec for c in columns}
+    types = {c.name: c.type_spec for c in columns if c.readable and c.type_spec is not None}
+    assert len(types) == len(columns)
     assert types["id"].params == IntegerParams(64)
     assert types["amount"].params == DecimalParams(12, 4)
     assert types["amount"].native.identity == ("pg_catalog", "numeric")
@@ -108,6 +110,30 @@ def test_postgres_catalog_reads_native_types(postgres_catalog: PsycopgBackend) -
 
 
 @pytest.mark.postgres
+def test_postgres_catalog_preserves_resolved_default_schema(
+    postgres_catalog: PsycopgBackend,
+) -> None:
+    db = postgres_catalog
+    schema = unique_name("NativeDefault")
+    db.dialect.default_schema = schema.lower()
+    db.execute("begin")
+    db.execute(f'create schema "{schema}"')
+    db.execute(f'create table "{schema}"."Items" (from_case_fallback integer)')
+
+    name = TableRef(None, "items")
+    resolved, columns = get_catalog_columns(db, name)
+    assert resolved == TableRef(schema, "Items")
+    assert [c.name for c in columns] == ["from_case_fallback"]
+    assert resolve_table(db, name) == TableRef(None, "Items")
+
+    db.execute(f"create schema {schema.lower()}")
+    db.execute(f"create table {schema.lower()}.items (from_exact_match integer)")
+    resolved, columns = get_catalog_columns(db, name)
+    assert db.dialect.table_sql(resolved) == f'"{schema.lower()}"."items"'
+    assert [c.name for c in columns] == ["from_exact_match"]
+
+
+@pytest.mark.postgres
 def test_postgres_catalog_checks_schema_and_column_privileges(
     postgres_catalog: PsycopgBackend,
 ) -> None:
@@ -116,7 +142,15 @@ def test_postgres_catalog_checks_schema_and_column_privileges(
     db.execute("begin")
     db.execute(f"create role {role}")
     db.execute(f"create schema {schema}")
-    db.execute(f"create table {schema}.items (visible integer, private text)")
+    db.execute(f"create type {schema}.secret_enum as enum ('private_label')")
+    db.execute(f"create domain {schema}.secret_domain as numeric(8,3)")
+    db.execute(f"""
+        create table {schema}.items (
+            visible integer, private_enum {schema}.secret_enum,
+            private_domain {schema}.secret_domain
+        )
+    """)
+    db.execute(f"create table {schema}.unreadable (private text)")
     db.execute(f'create table {schema}."ITEMS" (other integer)')
     db.execute(f'grant select on {schema}."ITEMS" to {role}')
     db.execute(f"set local role {role}")
@@ -127,18 +161,39 @@ def test_postgres_catalog_checks_schema_and_column_privileges(
     db.execute(f"set local role {role}")
     with pytest.raises(LookupError, match="has no readable columns"):
         get_catalog_columns(db, TableRef(schema, "items"))
+    with pytest.raises(LookupError, match="has no readable columns"):
+        get_catalog_columns(db, TableRef(schema, "unreadable"))
     _, allowed = get_catalog_columns(db, TableRef(schema, "ITEMS"))
     assert [c.name for c in allowed] == ["other"]
     db.execute("reset role")
     db.execute(f"grant select (visible) on {schema}.items to {role}")
     db.execute(f"set local role {role}")
-    with pytest.raises(LookupError, match="private"):
-        get_catalog_columns(db, TableRef(schema, "items"))
+    table = TableRef(schema, "items")
+    _, columns = get_catalog_columns(db, table)
+    assert [c.name for c in columns] == ["visible", "private_enum", "private_domain"]
+    assert columns[0].readable
+    assert columns[0].type_spec is not None
+    assert columns[0].type_spec.params == IntegerParams(32)
+    assert columns[1:] == [
+        CatalogColumn("private_enum", None, readable=False),
+        CatalogColumn("private_domain", None, readable=False),
+    ]
+    assert [c.name for c in get_columns(db, table)] == ["visible"]
+    raw = db.execute(db.dialect.catalog_columns_query(table))
+    assert [tuple(row) for row in raw[1:]] == [
+        (name, False, None, None, None, None, None, None)
+        for name in ("private_enum", "private_domain")
+    ]
     db.execute("reset role")
     db.execute(f"grant select on {schema}.items to {role}")
     db.execute(f"set local role {role}")
-    _, columns = get_catalog_columns(db, TableRef(schema, "items"))
-    assert [c.name for c in columns] == ["visible", "private"]
+    _, columns = get_catalog_columns(db, table)
+    assert [c.name for c in columns] == ["visible", "private_enum", "private_domain"]
+    assert all(c.readable for c in columns)
+    enum, domain = columns[1].type_spec, columns[2].type_spec
+    assert enum is not None and enum.params == EnumParams(("private_label",))
+    assert domain is not None and domain.params == DecimalParams(8, 3)
+    assert domain.domains[0].identity == (schema, "secret_domain")
 
 
 @pytest.mark.duckdb
@@ -156,7 +211,8 @@ def test_duckdb_catalog_reads_parameterized_native_types(duckdb_backend: DuckDBB
     """)
     name, columns = get_catalog_columns(db, TableRef("nativetypes", "items"))
     assert name == TableRef("NativeTypes", "Items")
-    types = {column.name: column.type_spec for column in columns}
+    types = {c.name: c.type_spec for c in columns if c.readable and c.type_spec is not None}
+    assert len(types) == len(columns)
     assert types["id"].params == IntegerParams(128, signed=False)
     assert types["price"].params == FloatParams(53)
     assert types["amount"].params == DecimalParams(18, 3)
@@ -188,3 +244,45 @@ def test_duckdb_catalog_honors_temporary_table_resolution(duckdb_backend: DuckDB
     assert [c.name for c in columns] == ["temporary"]
     with pytest.raises(LookupError, match="has no readable columns"):
         get_catalog_columns(db, TableRef(None, "orphan"))
+
+
+@pytest.mark.parametrize(
+    "fixture_name",
+    [
+        pytest.param("postgres_catalog", marks=pytest.mark.postgres),
+        pytest.param("duckdb_backend", marks=pytest.mark.duckdb),
+    ],
+)
+def test_catalog_matches_legacy_supported_column_metadata(
+    fixture_name: str, request: pytest.FixtureRequest
+) -> None:
+    db: Connector = request.getfixturevalue(fixture_name)
+    table = TableRef(None, unique_name("catalog_parity"))
+    declarations = (
+        ("id", "bigint"),
+        ("amount", "decimal(18,3)"),
+        ("raw", "numeric"),
+        ("single", "real"),
+        ("wide", "double precision"),
+        ("label", "varchar(19)"),
+        ("active", "boolean"),
+        ("day", "date"),
+        ("moment", "timestamp"),
+        ("instant", "timestamp with time zone"),
+    )
+    db.execute("begin")
+    fields = ", ".join(f"{db.dialect.quote_ident(name)} {dtype}" for name, dtype in declarations)
+    db.execute(f"create table {db.dialect.table_sql(table)} ({fields})")
+    legacy = get_columns(db, table)
+    _, catalog = get_catalog_columns(db, table)
+
+    assert (
+        [c.name for c in catalog] == [c.name for c in legacy] == [name for name, _ in declarations]
+    )
+    for old, new in zip(legacy, catalog, strict=True):
+        spec = new.type_spec
+        assert new.readable and spec is not None
+        assert spec.family is old.family
+        assert (spec.params.scale if isinstance(spec.params, DecimalParams) else None) == old.scale
+        precision = spec.params.precision if isinstance(spec.params, FloatParams) else None
+        assert precision == old.precision

@@ -4,7 +4,7 @@ from dataclasses import FrozenInstanceError, asdict, replace
 
 import pytest
 
-from whydiff.dialects.duckdb_catalog import parse_type
+from whydiff.dialects.duckdb_catalog import _MAX_NESTING, parse_type
 from whydiff.dialects.postgres_catalog import columns_from_rows
 from whydiff.model import (
     ArrayParams,
@@ -19,6 +19,7 @@ from whydiff.model import (
     TemporalParams,
     TextParams,
     TypeFamily,
+    TypeSpec,
 )
 
 
@@ -102,6 +103,40 @@ def test_duckdb_decimal_catalog_fields_must_agree() -> None:
     assert parse_type("DECIMAL(10,2)", 10, 2).params == DecimalParams(10, 2)
     assert parse_type("DECIMAL(10,2)", 12, 2).issue == "catalog_type_mismatch"
     assert parse_type("DECIMAL(10,2)", 10, 3).issue == "catalog_type_mismatch"
+    array = parse_type("DECIMAL(10,2)[4]", 12, 3).params
+    assert isinstance(array, ArrayParams)
+    assert array.element.params == DecimalParams(10, 2)
+
+
+@pytest.mark.parametrize(
+    "descriptor_at_limit",
+    [
+        "INTEGER" + "[]" * (_MAX_NESTING - 1),
+        "MAP(INTEGER, STRUCT(x INTEGER" + "[]" * (_MAX_NESTING - 3) + "))",
+        "MAP(INTEGER, STRUCT(x INTEGER)" + "[]" * (_MAX_NESTING - 3) + ")",
+        "STRUCT(x MAP(INTEGER, INTEGER))" + "[]" * (_MAX_NESTING - 3),
+    ],
+)
+def test_duckdb_type_tree_depth_limit(descriptor_at_limit: str) -> None:
+    def depth(spec: TypeSpec) -> int:
+        params = spec.params
+        if isinstance(params, ArrayParams):
+            return 1 + depth(params.element)
+        if isinstance(params, MapParams):
+            return 1 + max(depth(params.key), depth(params.value))
+        if isinstance(params, StructParams):
+            return 1 + max(depth(child) for _, child in params.fields)
+        return 1
+
+    spec = parse_type(descriptor_at_limit)
+    assert spec.issue is None
+    assert depth(spec) == _MAX_NESTING
+
+    too_deep = descriptor_at_limit + "[4]"
+    rejected = parse_type(too_deep)
+    assert rejected.family is TypeFamily.OTHER
+    assert rejected.native.descriptor == too_deep
+    assert rejected.issue == "invalid_type_descriptor"
 
 
 @pytest.mark.parametrize(
@@ -128,6 +163,7 @@ def test_postgres_typmod_and_builtin_identity(
 ) -> None:
     [column] = columns_from_rows([("value", True, name, schema, name, "b", typmod, [])])
     spec = column.type_spec
+    assert column.readable and spec is not None
     assert (spec.family, spec.params) == (family, params)
     assert (spec.native.identity, spec.native.typmod) == ((schema, name), typmod)
 

@@ -134,8 +134,11 @@ class TypeSpec:
 
 @dataclass(frozen=True, slots=True)
 class CatalogColumn:
+    """A discovered column, with native metadata only when it is readable."""
+
     name: str
-    type_spec: TypeSpec
+    type_spec: TypeSpec | None
+    readable: bool = True
 
 
 @dataclass(frozen=True)

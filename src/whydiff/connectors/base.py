@@ -88,7 +88,10 @@ def resolve_table(conn: Connector, table: TableRef, label: str = "table") -> Tab
     table created as ``"Orders"``. An exact match wins; otherwise the name must
     match exactly one table ignoring case.
     """
-    return _resolve_table(conn, table, conn.dialect.tables_query(table), label)
+    resolved = _resolve_table(conn, table, conn.dialect.tables_query(table), label)
+    if table.schema is None and resolved.schema is not None:
+        return TableRef(None, resolved.name)
+    return resolved
 
 
 def _resolve_table(conn: Connector, table: TableRef, sql: str, label: str) -> TableRef:
@@ -105,7 +108,8 @@ def _resolve_table(conn: Connector, table: TableRef, sql: str, label: str) -> Ta
             summary="table name is ambiguous; use the exact case",
         )
     actual_schema, actual_name = found[0]
-    return TableRef(actual_schema if table.schema else None, actual_name)
+    # Keep a differently spelled default schema for the catalog lookup.
+    return TableRef(actual_schema if table.schema or actual_schema != schema else None, actual_name)
 
 
 def get_columns(conn: Connector, table: TableRef, label: str = "columns") -> list[Column]:

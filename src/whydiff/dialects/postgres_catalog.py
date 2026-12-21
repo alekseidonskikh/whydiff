@@ -7,7 +7,6 @@ from dataclasses import replace
 from itertools import groupby
 from typing import cast
 
-from whydiff._validation import InvalidSchema
 from whydiff.constants import FLOAT32_PRECISION, FLOAT64_PRECISION
 from whydiff.model import (
     ArrayParams,
@@ -62,7 +61,7 @@ def columns_query(schema: str, table: str) -> str:
     """Walk domain bases and array elements, carrying effective typmod."""
     return f"""
         with recursive attrs as (
-            select a.attnum, a.attname, a.atttypid, a.atttypmod,
+            select a.attrelid, a.attnum, a.attname,
                    pg_catalog.has_column_privilege(c.oid, a.attnum, 'SELECT') as readable
             {_RELATIONS}
             join pg_catalog.pg_attribute as a on a.attrelid = c.oid
@@ -72,7 +71,10 @@ def columns_query(schema: str, table: str) -> str:
               and a.attnum > 0 and not a.attisdropped
         ),
         types(attnum, oid, typmod, depth) as (
-            select attnum, atttypid, atttypmod, 0 from attrs where readable
+            select a.attnum, a.atttypid, a.atttypmod, 0
+            from attrs as visible
+            join pg_catalog.pg_attribute as a using (attrelid, attnum)
+            where visible.readable
             union all
             select p.attnum,
                    case when t.typtype = 'd' then t.typbasetype else t.typelem end,
@@ -84,8 +86,10 @@ def columns_query(schema: str, table: str) -> str:
         )
         select a.attname, a.readable, pg_catalog.format_type(t.oid, p.typmod),
                n.nspname, t.typname, t.typtype, p.typmod,
-               array(select e.enumlabel::pg_catalog.text from pg_catalog.pg_enum as e
-                     where e.enumtypid = t.oid order by e.enumsortorder)
+               case when t.typtype = 'e' then
+                   array(select e.enumlabel::pg_catalog.text from pg_catalog.pg_enum as e
+                         where e.enumtypid = t.oid order by e.enumsortorder)
+               end
         from attrs as a
         left join types as p on p.attnum = a.attnum
         left join pg_catalog.pg_type as t on t.oid = p.oid
@@ -105,6 +109,8 @@ def _scalar(native: NativeType, identity: tuple[str, str], typmod: int) -> TypeS
     if name == "numeric":
         if typmod < 0:
             return TypeSpec(TypeFamily.DECIMAL, native, DecimalParams())
+        # PostgreSQL adds the four-byte varlena header to the packed typmod.
+        # Precision occupies the upper 16 bits and scale is a signed 11-bit value.
         packed = typmod - 4
         precision = (packed >> 16) & 0xFFFF
         scale = (packed & 0x7FF) ^ 0x400
@@ -123,10 +129,8 @@ def columns_from_rows(rows: Sequence[Sequence[object]]) -> list[CatalogColumn]:
     for name, group in groupby(rows, key=lambda row: str(row[0])):
         attributes = list(group)
         if not attributes[0][1]:
-            raise InvalidSchema(
-                "Column is not readable: " + repr(name),
-                summary="table has columns without SELECT privilege",
-            )
+            columns.append(CatalogColumn(name, None, readable=False))
+            continue
         spec: TypeSpec | None = None
         for row in reversed(attributes):
             identity = (str(row[3]), str(row[4]))
