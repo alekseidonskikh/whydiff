@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import random
 import struct
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
@@ -19,6 +20,7 @@ from whydiff.dialects.numeric import (
     NumericSession,
     NumericSupport,
     decode_numeric_transport,
+    float_shortest_sql,
     numeric_evidence,
     numeric_session_sql,
     numeric_sql,
@@ -303,3 +305,64 @@ def test_native_catalog_and_session_gate(backend: Any) -> None:
     finally:
         if engine is NumericEngine.POSTGRES:
             backend.execute("rollback")
+
+
+def test_duckdb_decimal_array_catalog_rejects_scalar_confirmations(duckdb_backend: Any) -> None:
+    from whydiff.model import TableRef
+
+    table = unique_name("d3a_decimal_array")
+    duckdb_backend.execute(
+        f"create temporary table {table}(scalar decimal(18,3), "
+        "variable decimal(18,3)[], fixed decimal(18,3)[4], nested decimal(18,3)[][])"
+    )
+    dialect = duckdb_backend.dialect
+    columns = dialect.catalog_columns_from_rows(
+        duckdb_backend.execute(dialect.catalog_columns_query(TableRef("main", table)))
+    )
+    gate = replace(observed_session(duckdb_backend), reviewed_build=True, reviewed_transport=True)
+    assert [col.name for col in columns] == ["scalar", "variable", "fixed", "nested"]
+    for col in columns:
+        assert col.type_spec is not None
+        for scale in (None, 2):
+            evidence = numeric_evidence(
+                gate,
+                col.type_spec,
+                CanonicalForm.EXACT_DECIMAL,
+                PlanNormalizationRules(decimal_scale=scale),
+            )
+            if col.name == "scalar":
+                assert col.type_spec.family is TypeFamily.DECIMAL
+                assert evidence.support is not NumericSupport.UNSUPPORTED
+            else:
+                assert col.type_spec.family is TypeFamily.ARRAY
+                assert evidence.support is NumericSupport.UNSUPPORTED
+                assert evidence.issue is NumericEvidenceIssue.NATIVE_TYPE
+                assert not evidence.confirmations
+
+
+def test_shortest_sql_before_half_up(backend: Any) -> None:
+    engine = engine_for(backend)
+    if engine is NumericEngine.POSTGRES:
+        backend.execute("set search_path = pg_catalog, pg_temp")
+        backend.execute("set extra_float_digits = 3")
+    cases = (
+        (float.fromhex("0x1.2790b28c3ebb6p+58"), "3.327768586445736e17"),
+        (float.fromhex("0x1.da56a4b0835c0p+88"), "57344e22"),
+        (float.fromhex("0x1.e353f7ced9168p-4"), "0.118"),
+        (-0.00125, "-0.00125"),
+    )
+    shortest = float_shortest_sql("x", engine)
+    rounded = numeric_sql(
+        "x", engine, CanonicalForm.FLOAT64_ROUNDED, PlanNormalizationRules(float_digits=2)
+    )
+    values = ", ".join(
+        f"({i}, '{value!r}'::double precision)" for i, (value, _) in enumerate(cases)
+    )
+    rows = backend.execute(
+        f"select {shortest}, {rounded} from (values {values}) s(id,x) order by id"
+    )
+    for (text, _), (_, expected) in zip(rows, cases, strict=True):
+        assert Decimal(text) == Decimal(expected)
+    assert rows[-1][1] == "-13e-4"
+    if engine is NumericEngine.DUCKDB:
+        assert rows[-1][0] == "-0.00125"

@@ -103,10 +103,25 @@ def test_shortest_confirmation_is_independent_of_strict_float(engine: NumericEng
             FloatParams(24),
         )
         narrow = NumericSession(
-            engine, "160016", _PG_BUILD, 0, reviewed_transport=True, reviewed_build=True
+            engine,
+            "160016",
+            _PG_BUILD,
+            0,
+            reviewed_transport=True,
+            reviewed_build=True,
+            reviewed_postgres_catalog=True,
         )
         full = replace(narrow, extra_float_digits=3)
         issue = NumericEvidenceIssue.POSTGRES_FLOAT_OUTPUT
+        without_catalog = replace(full, reviewed_postgres_catalog=False)
+        for form, rules in (
+            (CanonicalForm.FLOAT64_BITS, PlanNormalizationRules()),
+            (CanonicalForm.FLOAT64_ROUNDED, PlanNormalizationRules(float_digits=3)),
+        ):
+            denied = numeric_evidence(without_catalog, spec, form, rules)
+            assert denied.support is NumericSupport.NOT_VERIFIED
+            assert denied.issue is NumericEvidenceIssue.POSTGRES_CATALOG
+            assert not denied.confirmations
     else:
         spec = parse_type("FLOAT")
         narrow = NumericSession(
@@ -165,10 +180,16 @@ def test_shortest_confirmation_is_independent_of_strict_float(engine: NumericEng
         ("UBIGINT", NumericSupport.UNSUPPORTED),
         ("HUGEINT", NumericSupport.UNSUPPORTED),
         ("DECIMAL(39,1)", NumericSupport.UNSUPPORTED),
+        ("DECIMAL(18,3)[]", NumericSupport.UNSUPPORTED),
+        ("DECIMAL(18,3)[4]", NumericSupport.UNSUPPORTED),
+        ("DECIMAL(18,3)[][]", NumericSupport.UNSUPPORTED),
         ("JSON", NumericSupport.UNSUPPORTED),
     ],
 )
-def test_duckdb_native_type_scope(descriptor: str, support: NumericSupport) -> None:
+@pytest.mark.parametrize("scale", [None, 2])
+def test_duckdb_native_type_scope(
+    descriptor: str, support: NumericSupport, scale: int | None
+) -> None:
     gate = NumericSession(
         NumericEngine.DUCKDB,
         "v2.0.1",
@@ -178,7 +199,9 @@ def test_duckdb_native_type_scope(descriptor: str, support: NumericSupport) -> N
     )
     spec = parse_type(descriptor)
     evidence = numeric_evidence(
-        gate, spec, CanonicalForm.EXACT_DECIMAL, PlanNormalizationRules(decimal_scale=2)
+        gate, spec, CanonicalForm.EXACT_DECIMAL, PlanNormalizationRules(decimal_scale=scale)
     )
     assert evidence.support is support
     assert bool(evidence.confirmations) is (support is NumericSupport.VERIFIED)
+    if support is NumericSupport.UNSUPPORTED:
+        assert evidence.issue is NumericEvidenceIssue.NATIVE_TYPE

@@ -39,6 +39,7 @@ class NumericEvidenceIssue(StrEnum):
     NATIVE_TYPE = "native_type"
     BUILD = "build"
     TRANSPORT = "transport"
+    POSTGRES_CATALOG = "postgres_catalog"
     POSTGRES_FLOAT_OUTPUT = "postgres_float_output"
     DUCKDB_FORMATTER = "duckdb_formatter"
 
@@ -58,6 +59,8 @@ class NumericSession:
     The caller attests the reviewed native build and, for DuckDB, its int128
     formatter path separately. Transport evidence refers to the driver,
     adapters and projections tested together on this connection.
+    For PostgreSQL the caller also attests that SQL resolves to the built-in
+    types, casts, operators and functions and that the execution role can use them.
     """
 
     engine: NumericEngine
@@ -67,13 +70,14 @@ class NumericSession:
     reviewed_transport: bool = False
     reviewed_build: bool = False
     reviewed_duckdb_int128: bool = False
+    reviewed_postgres_catalog: bool = False
 
 
 def numeric_session_sql(engine: NumericEngine) -> str:
     if engine is NumericEngine.POSTGRES:
         return (
-            "select current_setting('server_version_num'), version(), "
-            "current_setting('extra_float_digits')"
+            "select pg_catalog.current_setting('server_version_num'), pg_catalog.version(), "
+            "pg_catalog.current_setting('extra_float_digits')"
         )
     return "pragma version"
 
@@ -109,7 +113,12 @@ def decode_numeric_transport(
 
 
 def _supported_type(engine: NumericEngine, spec: TypeSpec) -> bool:
-    if spec.issue is not None or spec.domains or spec.native.dialect != engine.value:
+    if (
+        spec.family not in (TypeFamily.INTEGER, TypeFamily.DECIMAL, TypeFamily.FLOAT)
+        or spec.issue is not None
+        or spec.domains
+        or spec.native.dialect != engine.value
+    ):
         return False
     if engine is NumericEngine.DUCKDB:
         descriptor = spec.native.descriptor
@@ -199,6 +208,8 @@ def numeric_evidence(
         return NumericEvidence(NumericSupport.NOT_VERIFIED, NumericEvidenceIssue.BUILD)
     if not session.reviewed_transport:
         return NumericEvidence(NumericSupport.NOT_VERIFIED, NumericEvidenceIssue.TRANSPORT)
+    if session.engine is NumericEngine.POSTGRES and not session.reviewed_postgres_catalog:
+        return NumericEvidence(NumericSupport.NOT_VERIFIED, NumericEvidenceIssue.POSTGRES_CATALOG)
     normalized_float = form is CanonicalForm.FLOAT64_ROUNDED
     if (
         normalized_float
@@ -285,7 +296,9 @@ def _bits_sql(value: str, engine: NumericEngine) -> str:
     return f"printf('%016x', ({value}::bit)::ubigint)"
 
 
-def _corrected_float_text(value: str, native: str, engine: NumericEngine) -> str:
+def float_shortest_sql(value: str, engine: NumericEngine) -> str:
+    """Render shortest-roundtrip text for an already widened DOUBLE expression."""
+    native = f"({value})::text"
     postgres = engine is NumericEngine.POSTGRES
     bits = (
         f"(('x'||{_bits_sql(f'abs({value})', engine)})::bit(64)::bigint)"
@@ -338,7 +351,7 @@ def _corrected_float_text(value: str, native: str, engine: NumericEngine) -> str
 
 
 def _rounded_float_sql(value: str, digits: int, engine: NumericEngine) -> str:
-    corrected = _corrected_float_text(value, f"({value})::text", engine)
+    corrected = float_shortest_sql(value, engine)
     barrier = "offset 0" if engine is NumericEngine.POSTGRES else ""
     return f"""(
       select (case when {value} < 0 then '-' else '' end) || rtrim(head, '0') || 'e'
