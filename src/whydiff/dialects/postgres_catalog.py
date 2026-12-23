@@ -15,7 +15,6 @@ from whydiff.model import (
     EnumParams,
     FloatParams,
     IntegerParams,
-    NativeFamily,
     NativeType,
     TemporalParams,
     TextParams,
@@ -30,11 +29,11 @@ _RELATIONS = """
 _RELKINDS = "c.relkind in ('r', 'p', 'v', 'm', 'f')"
 _INTEGERS = {"int2": 16, "int4": 32, "int8": 64}
 _FLOATS = {"float4": FLOAT32_PRECISION, "float8": FLOAT64_PRECISION}
-_SIMPLE: dict[str, TypeFamily | NativeFamily] = {
+_SIMPLE: dict[str, TypeFamily] = {
     "bool": TypeFamily.BOOLEAN,
     "date": TypeFamily.DATE,
-    "uuid": NativeFamily.UUID,
-    "bytea": NativeFamily.BINARY,
+    "uuid": TypeFamily.UUID,
+    "bytea": TypeFamily.BINARY,
 }
 
 
@@ -140,13 +139,11 @@ def columns_from_rows(rows: Sequence[Sequence[object]]) -> list[CatalogColumn]:
             if kind == "d" and spec is not None:
                 spec = replace(spec, domains=(native, *spec.domains))
             elif spec is not None:
-                spec = TypeSpec(NativeFamily.ARRAY, native, ArrayParams(spec))
+                spec = TypeSpec(TypeFamily.ARRAY, native, ArrayParams(spec))
             elif kind == "e":
-                spec = TypeSpec(
-                    NativeFamily.ENUM, native, EnumParams(tuple(cast(list[str], row[7])))
-                )
+                spec = TypeSpec(TypeFamily.ENUM, native, EnumParams(tuple(cast(list[str], row[7]))))
             elif kind == "c":
-                spec = TypeSpec(NativeFamily.STRUCT, native)
+                spec = TypeSpec(TypeFamily.STRUCT, native)
             else:
                 spec = _scalar(native, identity, typmod)
         if spec is not None:

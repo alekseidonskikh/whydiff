@@ -7,11 +7,7 @@ from enum import StrEnum
 
 
 class TypeFamily(StrEnum):
-    """Database-independent group of column types.
-
-    Normalization rules are defined per family, so a ``bigint`` in Postgres and
-    a ``BIGINT`` in DuckDB hash to the same value.
-    """
+    """Database-independent type families, including catalog-only families."""
 
     INTEGER = "integer"
     DECIMAL = "decimal"
@@ -22,7 +18,16 @@ class TypeFamily(StrEnum):
     TIMESTAMP = "timestamp"
     TIMESTAMPTZ = "timestamptz"
     OTHER = "other"
+    UUID = "uuid"
+    BINARY = "binary"
+    ENUM = "enum"
+    ARRAY = "array"
+    MAP = "map"
+    STRUCT = "struct"
 
+
+# Keep the D1 import available with the unified enum.
+NativeFamily = TypeFamily
 
 TIMESTAMP_FAMILIES = (TypeFamily.TIMESTAMP, TypeFamily.TIMESTAMPTZ)
 
@@ -41,17 +46,6 @@ class Column:
     precision: int | None = None
 
 
-class NativeFamily(StrEnum):
-    """Recognized catalog families outside the legacy comparison model."""
-
-    UUID = "uuid"
-    BINARY = "binary"
-    ENUM = "enum"
-    ARRAY = "array"
-    MAP = "map"
-    STRUCT = "struct"
-
-
 @dataclass(frozen=True, slots=True)
 class NativeType:
     dialect: str
@@ -68,6 +62,8 @@ class IntegerParams:
 
 @dataclass(frozen=True, slots=True)
 class DecimalParams:
+    """A declared precision and scale, or two None values for unconstrained DECIMAL."""
+
     precision: int | None = None
     scale: int | None = None
 
@@ -114,7 +110,7 @@ class StructParams:
 class TypeSpec:
     """Immutable native type metadata, independent of the comparison plan."""
 
-    family: TypeFamily | NativeFamily
+    family: TypeFamily
     native: NativeType
     params: (
         IntegerParams

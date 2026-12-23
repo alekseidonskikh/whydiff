@@ -16,7 +16,6 @@ from whydiff.model import (
     FloatParams,
     IntegerParams,
     MapParams,
-    NativeFamily,
     StructParams,
     TableRef,
     TemporalParams,
@@ -96,9 +95,9 @@ def test_postgres_catalog_reads_native_types(postgres_catalog: PsycopgBackend) -
     assert types["currency"].params == TextParams(3, fixed_width=True)
     assert types["mood"].params == EnumParams(("z", "a,b", "it's"))
     assert types["mood"].native.identity == (schema, "Mood")
-    assert types["notes"].family is NativeFamily.STRUCT
-    assert types["identifier"].family is NativeFamily.UUID
-    assert types["payload"].family is NativeFamily.BINARY
+    assert types["notes"].family is TypeFamily.STRUCT
+    assert types["identifier"].family is TypeFamily.UUID
+    assert types["payload"].family is TypeFamily.BINARY
     assert get_columns(db, TableRef(schema, "Items"))[3] == Column(
         "price", "real", TypeFamily.FLOAT, precision=24
     )
@@ -219,8 +218,8 @@ def test_duckdb_catalog_reads_parameterized_native_types(duckdb_backend: DuckDBB
     assert types["moment"].params == TemporalParams(9)
     assert types["instant"].family is TypeFamily.TIMESTAMPTZ
     assert types["mood"].params == EnumParams(("z", "a,b", "it's"))
-    assert types["identifier"].family is NativeFamily.UUID
-    assert types["payload"].family is NativeFamily.BINARY
+    assert types["identifier"].family is TypeFamily.UUID
+    assert types["payload"].family is TypeFamily.BINARY
     struct = types["details"].params
     assert isinstance(struct, StructParams)
     assert tuple(field for field, _ in struct.fields) == ("a,b", "other")
