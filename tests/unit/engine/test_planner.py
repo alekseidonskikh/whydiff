@@ -399,10 +399,51 @@ def test_timestamp_rule_json_round_trip(payload: str, explicit: int | None) -> N
     assert NormalizationRules.model_validate_json("{}").timestamp_precision == 6
 
 
-@pytest.mark.parametrize("invalid", [-1, 10, True, 6.5, "6"])
-def test_timestamp_precision_must_be_an_integer_in_range(invalid: object) -> None:
+@pytest.mark.parametrize(
+    ("name", "lower", "upper"),
+    [("timestamp_precision", 0, 9), ("decimal_scale", 0, 18), ("float_digits", 1, 17)],
+)
+def test_planner_normalization_rule_bounds(name: str, lower: int, upper: int) -> None:
+    for value in (None, lower, upper):
+        assert PlanNormalizationRules.model_validate({name: value}).model_dump()[name] == value
+    for value in (lower - 1, upper + 1):
+        with pytest.raises(ValidationError):
+            PlanNormalizationRules.model_validate({name: value})
+
+
+@pytest.mark.parametrize("name", ["timestamp_precision", "decimal_scale", "float_digits"])
+@pytest.mark.parametrize("value", ["1", 1.0, True])
+def test_plan_rules_require_integer_inputs_legacy_coerces(name: str, value: object) -> None:
     with pytest.raises(ValidationError):
-        PlanNormalizationRules.model_validate({"timestamp_precision": invalid})
+        PlanNormalizationRules.model_validate({name: value})
+    assert NormalizationRules.model_validate({name: value}).model_dump()[name] == 1
+
+
+@pytest.mark.parametrize("name", ["timestamp_precision", "decimal_scale", "float_digits"])
+def test_plan_rules_and_legacy_reject_fractional_integer_settings(name: str) -> None:
+    with pytest.raises(ValidationError):
+        PlanNormalizationRules.model_validate({name: 1.5})
+    with pytest.raises(ValidationError):
+        NormalizationRules.model_validate({name: 1.5})
+
+
+@pytest.mark.parametrize("name", ["trim_strings", "case_insensitive"])
+@pytest.mark.parametrize("value", [1, "true"])
+def test_plan_rules_require_boolean_flags_legacy_coerces(name: str, value: object) -> None:
+    for flag in (True, False):
+        assert PlanNormalizationRules.model_validate({name: flag}).model_dump()[name] is flag
+    with pytest.raises(ValidationError):
+        PlanNormalizationRules.model_validate({name: value})
+    assert NormalizationRules.model_validate({name: value}).model_dump()[name] is True
+
+
+@pytest.mark.parametrize("precision", [None, 7, 8, 9])
+def test_plan_timestamp_precision_accepts_native_precision_and_nanoseconds(
+    precision: int | None,
+) -> None:
+    assert PlanNormalizationRules(timestamp_precision=precision).timestamp_precision == precision
+    with pytest.raises(ValidationError):
+        NormalizationRules.model_validate({"timestamp_precision": precision})
 
 
 @pytest.mark.parametrize("unknown", ["timestamp_precison", "float_precision"])
@@ -614,13 +655,31 @@ def test_confirmation_for_a_different_form_cannot_enable_execution() -> None:
 def test_column_model_requires_both_forms_only_for_executable_plans(l1: bool) -> None:
     strict = _PLANNER.plan_column(_col("v"), _col("v"), ColumnRole.VALUE)
     unverified = Planner().plan_column(_col("v"), _col("v"), ColumnRole.VALUE)
-    with pytest.raises(ValueError, match="requires confirmed L1 and L2"):
+    with pytest.raises(ValueError, match="requires both L1 and L2"):
         replace(strict, l1=None if l1 else strict.l1, l2=strict.l2 if l1 else None)
-    with pytest.raises(ValueError, match="has no executable plan"):
+    with pytest.raises(ValueError, match="cannot have executable L1 or L2"):
         form = CanonicalForm.EXACT_DECIMAL
         replace(unverified, l1=form if l1 else None, l2=None if l1 else form)
-    with pytest.raises(ValueError, match="requires confirmed L1 and L2"):
+
+
+def test_column_model_reports_distinct_invariant_failures() -> None:
+    column = _col("v")
+    strict = _PLANNER.plan_column(column, column, ColumnRole.VALUE)
+    unverified = Planner().plan_column(column, column, ColumnRole.VALUE)
+    with pytest.raises(ValueError, match="requires confirmed capabilities"):
         replace(strict, source=unverified.source)
+    with pytest.raises(ValueError, match="requires a comparison family"):
+        replace(strict, compare_as=None)
+    with pytest.raises(ValueError, match="cannot have a refusal reason"):
+        replace(strict, reason=PlanReason.INCOMPATIBLE_TYPES)
+    with pytest.raises(ValueError, match="cannot have a candidate form"):
+        replace(strict, candidate_form=CanonicalForm.EXACT_DECIMAL)
+    with pytest.raises(ValueError, match="requires a refusal reason"):
+        replace(unverified, reason=None)
+    with pytest.raises(ValueError, match="mode must agree with the applied rules"):
+        replace(strict, mode=ComparisonMode.NORMALIZED)
+    with pytest.raises(ValueError, match="mode must agree with the applied rules"):
+        replace(strict, rules=PlanNormalizationRules(decimal_scale=2))
 
 
 @pytest.mark.parametrize(
@@ -711,13 +770,51 @@ def test_unreadable_key_cannot_be_excluded() -> None:
     assert exc.value.role is ColumnRole.KEY
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_default_scope_includes_unreadable_unmatched_column(explicit: bool) -> None:
-    src, tgt = [_col("id"), _hidden("secret")], [_col("id")]
+@pytest.mark.parametrize("swap", [False, True])
+def test_default_scope_records_unreadable_unmatched_column_as_schema_difference(swap: bool) -> None:
+    src, tgt = [_col("id"), _col("v"), _hidden("secret")], [_col("ID"), _col("V")]
+    if swap:
+        src, tgt = tgt, src
+    plan = _PLANNER.plan(src, tgt, ["id"])
+    assert plan.only_in_source == (() if swap else ("secret",))
+    assert plan.only_in_target == (("secret",) if swap else ())
+    assert plan.unmatched_unreadable == UnreadableColumns(plan.only_in_source, plan.only_in_target)
+    assert plan.excluded_unreadable == UnreadableColumns()
+    assert plan.unverified_columns == ()
+    assert [item.source.name for item in plan.verified_values] == (["V"] if swap else ["v"])
+    assert [item.source.name for item in plan.column_plans] == (
+        ["ID", "V"] if swap else ["id", "v"]
+    )
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("role", list(ColumnRole))
+def test_explicit_unreadable_unmatched_column_is_rejected(swap: bool, role: ColumnRole) -> None:
+    src, tgt = [_col("id"), _hidden("secret")], [_col("ID")]
+    if swap:
+        src, tgt = tgt, src
+    keys, columns = (["secret"], []) if role is ColumnRole.KEY else (["id"], ["secret"])
     with pytest.raises(PlanError) as exc:
-        _PLANNER.plan(src, tgt, ["id"], columns=["secret"] if explicit else None)
+        _PLANNER.plan(src, tgt, keys, columns=columns)
     assert exc.value.reason is PlanReason.UNREADABLE_COLUMN
-    assert exc.value.unreadable.source == ("secret",)
+    assert exc.value.role is role
+    assert exc.value.unreadable == (
+        UnreadableColumns(target=("secret",)) if swap else UnreadableColumns(source=("secret",))
+    )
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_excluded_unreadable_unmatched_column_is_outside_scope(swap: bool) -> None:
+    src, tgt = [_col("id"), _hidden("secret")], [_col("ID")]
+    if swap:
+        src, tgt = tgt, src
+    plan = _PLANNER.plan(src, tgt, ["id"], exclude=["SECRET"])
+    assert plan.only_in_source == plan.only_in_target == ()
+    assert plan.unmatched_unreadable == UnreadableColumns()
+    assert plan.excluded_unreadable == (
+        UnreadableColumns(target=("secret",)) if swap else UnreadableColumns(source=("secret",))
+    )
+    assert plan.unverified_columns == plan.verified_values == ()
 
 
 @pytest.mark.parametrize("swap", [False, True])
@@ -748,6 +845,7 @@ def test_out_of_scope_unreadable_values_are_information_only(
     )
     assert [plan.source.name for plan in plan.column_plans] == ["id", "v"]
     assert plan.excluded_unreadable == UnreadableColumns(("private",), ("target_private",))
+    assert plan.unmatched_unreadable == UnreadableColumns()
     assert plan.only_in_source == plan.only_in_target == ()
     assert [plan.source.name for plan in plan.unverified_columns] == (["v"] if unsupported else [])
 
@@ -774,6 +872,10 @@ def test_unreadable_exact_alias_is_kept_even_if_unmatched() -> None:
     with pytest.raises(PlanError) as exc:
         _PLANNER.plan(source, target, ["id"], columns=["Amount"])
     assert exc.value.reason is PlanReason.UNREADABLE_COLUMN
+    default = _PLANNER.plan(source, target, ["id"])
+    assert default.only_in_source == ("Amount",)
+    assert default.unmatched_unreadable == UnreadableColumns(source=("Amount",))
+    assert [item.source.name for item in default.verified_values] == ["amount"]
 
 
 @pytest.mark.parametrize("swap", [False, True])
@@ -782,10 +884,11 @@ def test_hidden_case_variants_participate_in_pair_and_selector_ambiguity(swap: b
     target = [_col("id"), _col("AMOUNT")]
     if swap:
         source, target = target, source
-    with pytest.raises(PlanError) as exc:
-        _PLANNER.plan(source, target, ["id"], columns=["amount"])
-    assert exc.value.reason is PlanReason.AMBIGUOUS_PAIR
-    assert exc.value.catalog_columns == ("AMOUNT", "Amount", "amount")
+    for columns in (None, ["amount"]):
+        with pytest.raises(PlanError) as exc:
+            _PLANNER.plan(source, target, ["id"], columns=columns)
+        assert exc.value.reason is PlanReason.AMBIGUOUS_PAIR
+        assert exc.value.catalog_columns == ("AMOUNT", "Amount", "amount")
     with pytest.raises(PlanError) as exc:
         _PLANNER.plan(source, target, ["id"], exclude=["aMoUnT"])
     assert exc.value.reason is PlanReason.AMBIGUOUS_SELECTOR
@@ -854,7 +957,7 @@ def test_selection_and_exact_first_matching_across_catalog_orders(
     assert not plan.unverified_columns
 
 
-@pytest.mark.parametrize("selection", [None, [], ["value", "code"]])
+@pytest.mark.parametrize("selection", [None, ["value", "code"]])
 def test_preserved_schema_behavior_matches_legacy(selection: list[str] | None) -> None:
     source = [_col("value"), _col("id"), _col("Code"), _col("old"), _col("ignored"), _col("region")]
     target = [_col("REGION"), _col("ID"), _col("value"), _col("code"), _col("extra")]
@@ -876,6 +979,38 @@ def test_preserved_schema_behavior_matches_legacy(selection: list[str] | None) -
     assert [item.source.name for item in plan.column_plans if item.role is ColumnRole.VALUE] == [
         pair.name for pair in old_values
     ]
+
+
+@pytest.mark.parametrize(
+    ("selection", "expected_values", "only_in_source"),
+    [(None, ["v", "other"], ("old",)), ([], [], ()), (["V"], ["v"], ())],
+)
+def test_planner_selection_distinguishes_none_empty_and_explicit(
+    selection: list[str] | None, expected_values: list[str], only_in_source: tuple[str, ...]
+) -> None:
+    source = [_col("v"), _col("id"), _col("other"), _col("old"), _col("skip"), _col("part")]
+    target = [_col("PART"), _col("ID"), _col("V"), _col("other"), _col("skip")]
+    plan = _PLANNER.plan(source, target, ["PART", "id"], columns=selection, exclude=["skip"])
+    assert [item.source.name for item in plan.key.components] == ["part", "id"]
+    assert [item.source.name for item in plan.verified_values] == expected_values
+    assert plan.only_in_source == only_in_source
+
+
+def test_empty_selection_skips_unreadable_values_and_preserves_legacy_empty_selection() -> None:
+    source = [_col("id"), _hidden("hidden"), _hidden("solo")]
+    target = [_col("ID"), _col("hidden")]
+    plan = _PLANNER.plan(source, target, ["id"], columns=[])
+    assert [item.source.name for item in plan.column_plans] == ["id"]
+    assert plan.verified_values == ()
+    assert plan.only_in_source == plan.only_in_target == ()
+    assert plan.excluded_unreadable == UnreadableColumns(source=("hidden", "solo"))
+    assert plan.unmatched_unreadable == UnreadableColumns()
+    legacy = [
+        Column("id", "INTEGER", TypeFamily.INTEGER),
+        Column("v", "INTEGER", TypeFamily.INTEGER),
+    ]
+    _, legacy_values, _ = _prepare_schema(legacy, legacy, ["id"], [], ())
+    assert [pair.name for pair in legacy_values] == ["v"]
 
 
 @pytest.mark.parametrize(

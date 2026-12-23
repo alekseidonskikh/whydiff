@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from whydiff.constants import FLOAT32_PRECISION, FLOAT64_PRECISION
-from whydiff.engine.schema import _name_matches, _pair_columns
+from whydiff.engine.schema import name_matches, pair_columns
 from whydiff.model import (
     TIMESTAMP_FAMILIES,
     CatalogColumn,
@@ -143,26 +143,29 @@ class ColumnPlan:
 
     def __post_init__(self) -> None:
         normalized = self.rules != _NO_RULES
+        if normalized != (self.mode is ComparisonMode.NORMALIZED):
+            raise ValueError("The comparison mode must agree with the applied rules")
         if self.mode is ComparisonMode.UNVERIFIED:
-            if self.l1 is not None or self.l2 is not None or normalized or self.reason is None:
-                raise ValueError(
-                    "An unverified column requires a reason and has no executable plan"
-                )
+            if self.l1 is not None or self.l2 is not None:
+                raise ValueError("An unverified column cannot have executable L1 or L2")
+            if self.reason is None:
+                raise ValueError("An unverified column requires a refusal reason")
             return
+        if self.l1 is None or self.l2 is None:
+            raise ValueError("An executable column requires both L1 and L2")
+        if self.compare_as is None:
+            raise ValueError("An executable column requires a comparison family")
+        if self.reason is not None:
+            raise ValueError("An executable column cannot have a refusal reason")
+        if self.candidate_form is not None:
+            raise ValueError("An executable column cannot have a candidate form")
         if (
-            self.l1 is None
-            or self.l2 is None
-            or self.compare_as is None
-            or self.reason is not None
-            or self.candidate_form is not None
-            or not self.source.required_capabilities
+            not self.source.required_capabilities
             or not self.target.required_capabilities
             or self.source.missing_capabilities
             or self.target.missing_capabilities
         ):
-            raise ValueError("An executable column requires confirmed L1 and L2")
-        if normalized != (self.mode is ComparisonMode.NORMALIZED):
-            raise ValueError("The comparison mode must agree with the applied rules")
+            raise ValueError("An executable column requires confirmed capabilities")
 
     @property
     def enum_label_set_differs(self) -> bool:
@@ -215,6 +218,7 @@ class ComparisonPlan:
     only_in_source: tuple[str, ...]
     only_in_target: tuple[str, ...]
     excluded_unreadable: UnreadableColumns
+    unmatched_unreadable: UnreadableColumns = UnreadableColumns()
 
     @property
     def unverified_columns(self) -> tuple[ColumnPlan, ...]:
@@ -416,7 +420,7 @@ def _resolve(
     missing: PlanReason,
     role: ColumnRole | None = None,
 ) -> int:
-    matches = _name_matches(name, aliases)
+    matches = name_matches(name, aliases)
     if not matches:
         raise PlanError(missing, role=role)
     if len(matches) > 1:
@@ -496,10 +500,10 @@ class Planner:
         columns: Sequence[str] | None = None,
         exclude: Sequence[str] = (),
     ) -> ComparisonPlan:
-        """Match names, resolve selection, then check the selected scope and types."""
+        """Plan all columns when columns is None, or the keys and the listed columns."""
         if not key:
             raise PlanError(PlanReason.NO_KEY, role=ColumnRole.KEY)
-        entries, ambiguous = _pair_columns(source, target)
+        entries, ambiguous = pair_columns(source, target)
         aliases = [
             tuple(column.name for column in entry if column is not None) for entry in entries
         ]
@@ -521,13 +525,15 @@ class Planner:
         }
         if wanted & excluded:
             raise PlanError(PlanReason.SELECTED_COLUMN_EXCLUDED, role=ColumnRole.VALUE)
-        selected = ((wanted | keys) if columns else set(range(len(entries)))) - excluded
+        selected = (set(range(len(entries))) if columns is None else wanted | keys) - excluded
 
         plans = {}
         only_in_source = []
         only_in_target = []
         excluded_source: list[str] = []
         excluded_target: list[str] = []
+        unmatched_source: list[str] = []
+        unmatched_target: list[str] = []
         for index, (src, tgt) in enumerate(entries):
             if index not in selected:
                 excluded_source.extend(_unreadable_name(src))
@@ -544,15 +550,19 @@ class Planner:
                 plans[index] = self.plan_column(src, tgt, role)
                 continue
 
-            _check_readable(src, tgt, role)
+            if role is ColumnRole.KEY or index in wanted:
+                _check_readable(src, tgt, role)
             if role is ColumnRole.KEY:
                 raise PlanError(PlanReason.KEY_NOT_IN_BOTH_TABLES, role=role)
             if index in wanted:
                 raise PlanError(PlanReason.SELECTED_COLUMN_NOT_IN_BOTH_TABLES, role=role)
+            # An unmatched column proves a schema difference using its name alone.
             if src is not None:
                 only_in_source.append(src.name)
+                unmatched_source.extend(_unreadable_name(src))
             if tgt is not None:
                 only_in_target.append(tgt.name)
+                unmatched_target.extend(_unreadable_name(tgt))
 
         return ComparisonPlan(
             column_plans=tuple(plans.values()),
@@ -560,4 +570,7 @@ class Planner:
             only_in_source=tuple(only_in_source),
             only_in_target=tuple(only_in_target),
             excluded_unreadable=UnreadableColumns(tuple(excluded_source), tuple(excluded_target)),
+            unmatched_unreadable=UnreadableColumns(
+                tuple(unmatched_source), tuple(unmatched_target)
+            ),
         )

@@ -65,7 +65,7 @@ class _NamedColumn(Protocol):
 _ColumnT = TypeVar("_ColumnT", bound=_NamedColumn)
 
 
-def _pair_columns(
+def pair_columns(
     source: Sequence[_ColumnT], target: Sequence[_ColumnT]
 ) -> tuple[list[tuple[_ColumnT | None, _ColumnT | None]], set[str]]:
     """Match names in the full catalogs and retain ambiguous and unmatched entries."""
@@ -100,7 +100,7 @@ def _pair_columns(
     return entries, ambiguous
 
 
-def _name_matches(name: str, aliases: Sequence[tuple[str, ...]]) -> list[int]:
+def name_matches(name: str, aliases: Sequence[tuple[str, ...]]) -> list[int]:
     """Find exact matches before considering case-insensitive aliases."""
     matches = [i for i, names in enumerate(aliases) if name in names]
     if not matches:
@@ -111,7 +111,7 @@ def _name_matches(name: str, aliases: Sequence[tuple[str, ...]]) -> list[int]:
 
 def _resolve_name(name: str, aliases: Sequence[tuple[str, ...]], *, flag: str) -> int | None:
     """Resolve an exact name first, then an unambiguous case-insensitive alias."""
-    matches = _name_matches(name, aliases)
+    matches = name_matches(name, aliases)
     if len(matches) > 1:
         candidates = sorted({n for i in matches for n in aliases[i] if n.lower() == name.lower()})
         raise InvalidSchema(
@@ -136,7 +136,7 @@ def _match_columns(
     A selection or exclusion can name either side of a pair. Ignored columns
     do not count as a schema difference even if only one side has them.
     """
-    entries, ambiguous = _pair_columns(source, target)
+    entries, ambiguous = pair_columns(source, target)
     aliases = [tuple(c.name for c in entry if c is not None) for entry in entries]
     excluded_ids: set[int] = set()
     unknown: list[str] = []
