@@ -22,6 +22,8 @@ from whydiff.model import (
 )
 from whydiff.normalize.rules import PlanNormalizationRules
 
+_NO_RULES = PlanNormalizationRules()
+
 
 class ColumnRole(StrEnum):
     KEY = "key"
@@ -51,12 +53,7 @@ class CanonicalForm(StrEnum):
 
 
 class Capability(StrEnum):
-    """A verified operation in the current dialect and session.
-
-    A confirmation covers the native range of the applicable catalog types
-    and the L1 and L2 projections. Normalization claims cover the applicable
-    options, including the requested parameters and rounding carry.
-    """
+    """An operation that requires evidence for both comparison phases."""
 
     EXACT_INTEGER = "exact_integer"
     EXACT_DECIMAL = "exact_decimal"
@@ -77,6 +74,21 @@ class Capability(StrEnum):
     TIMESTAMP_TRUNCATION = "timestamp_truncation"
     ASCII_TRIM = "ascii_trim"
     UNICODE_LOWER = "unicode_lower"
+
+
+@dataclass(frozen=True, slots=True)
+class CapabilityConfirmation:
+    """Evidence scoped to a native type and the complete canonicalization.
+
+    The producer confirms the full native range for L1 and L2 in the current
+    session. Unicode lower requires agreement with the shared reference for
+    this run, including context-sensitive mappings after any requested trim.
+    """
+
+    capability: Capability
+    type_spec: TypeSpec
+    form: CanonicalForm
+    rules: PlanNormalizationRules = field(default_factory=PlanNormalizationRules)
 
 
 class NativeRule(StrEnum):
@@ -127,6 +139,30 @@ class ColumnPlan:
     l2: CanonicalForm | None = None
     rules: PlanNormalizationRules = field(default_factory=PlanNormalizationRules)
     reason: PlanReason | None = None
+    candidate_form: CanonicalForm | None = None
+
+    def __post_init__(self) -> None:
+        normalized = self.rules != _NO_RULES
+        if self.mode is ComparisonMode.UNVERIFIED:
+            if self.l1 is not None or self.l2 is not None or normalized or self.reason is None:
+                raise ValueError(
+                    "An unverified column requires a reason and has no executable plan"
+                )
+            return
+        if (
+            self.l1 is None
+            or self.l2 is None
+            or self.compare_as is None
+            or self.reason is not None
+            or self.candidate_form is not None
+            or not self.source.required_capabilities
+            or not self.target.required_capabilities
+            or self.source.missing_capabilities
+            or self.target.missing_capabilities
+        ):
+            raise ValueError("An executable column requires confirmed L1 and L2")
+        if normalized != (self.mode is ComparisonMode.NORMALIZED):
+            raise ValueError("The comparison mode must agree with the applied rules")
 
     @property
     def enum_label_set_differs(self) -> bool:
@@ -146,6 +182,17 @@ class KeyPlan:
     components: tuple[ColumnPlan, ...]
     normalization_requested: bool
 
+    def __post_init__(self) -> None:
+        if not self.components or any(
+            plan.role is not ColumnRole.KEY or plan.mode is ComparisonMode.UNVERIFIED
+            for plan in self.components
+        ):
+            raise ValueError("A key requires executable key components")
+        source_names = {plan.source.name for plan in self.components}
+        target_names = {plan.target.name for plan in self.components}
+        if len(source_names) != len(self.components) or len(target_names) != len(self.components):
+            raise ValueError("Key components must be distinct")
+
     @property
     def mode(self) -> ComparisonMode:
         if any(plan.mode is ComparisonMode.NORMALIZED for plan in self.components):
@@ -161,6 +208,8 @@ class UnreadableColumns:
 
 @dataclass(frozen=True, slots=True)
 class ComparisonPlan:
+    """Describe the selected scope and expose its separate execution inputs."""
+
     column_plans: tuple[ColumnPlan, ...]
     key: KeyPlan
     only_in_source: tuple[str, ...]
@@ -171,9 +220,18 @@ class ComparisonPlan:
     def unverified_columns(self) -> tuple[ColumnPlan, ...]:
         return tuple(plan for plan in self.column_plans if plan.mode is ComparisonMode.UNVERIFIED)
 
+    @property
+    def verified_values(self) -> tuple[ColumnPlan, ...]:
+        """Value projections in catalog order, after the ordered key components."""
+        return tuple(
+            plan
+            for plan in self.column_plans
+            if plan.role is ColumnRole.VALUE and plan.mode is not ComparisonMode.UNVERIFIED
+        )
+
 
 class PlanError(ValueError):
-    """A plan rejection with structured details for callers and reports."""
+    """A plan rejection with optional requested rules for the rejected pair."""
 
     def __init__(
         self,
@@ -183,6 +241,7 @@ class PlanError(ValueError):
         catalog_columns: tuple[str, ...] = (),
         unreadable: UnreadableColumns = UnreadableColumns(),
         column_plan: ColumnPlan | None = None,
+        requested_rules: PlanNormalizationRules | None = None,
     ) -> None:
         super().__init__(reason.value)
         self.reason = reason
@@ -190,6 +249,7 @@ class PlanError(ValueError):
         self.catalog_columns = catalog_columns
         self.unreadable = unreadable
         self.column_plan = column_plan
+        self.requested_rules = requested_rules
 
 
 # Each supported family has a strict representation and a base requirement
@@ -220,14 +280,34 @@ _PARAMETER_TYPES: dict[TypeFamily, type[object]] = {
 
 def _incomplete_type(spec: TypeSpec) -> bool:
     params = spec.params
-    return (
-        not isinstance(params, _PARAMETER_TYPES.get(spec.family, type(None)))
-        or (
-            isinstance(params, FloatParams)
-            and params.precision not in (FLOAT32_PRECISION, FLOAT64_PRECISION)
+    if not isinstance(params, _PARAMETER_TYPES.get(spec.family, type(None))):
+        return True
+    if isinstance(params, IntegerParams):
+        return type(params.bits) is not int or params.bits <= 0 or type(params.signed) is not bool
+    if isinstance(params, DecimalParams):
+        precision, scale = params.precision, params.scale
+        if precision is None and scale is None:
+            return False  # The catalog explicitly described an unconstrained decimal.
+        return type(precision) is not int or precision <= 0 or type(scale) is not int
+    if isinstance(params, FloatParams):
+        return type(params.precision) is not int or params.precision not in (
+            FLOAT32_PRECISION,
+            FLOAT64_PRECISION,
         )
-        or (isinstance(params, TemporalParams) and not 0 <= params.fractional_digits <= 9)
-    )
+    if isinstance(params, TemporalParams):
+        return type(params.fractional_digits) is not int or not 0 <= params.fractional_digits <= 9
+    if isinstance(params, TextParams):
+        length = params.length
+        return type(params.fixed_width) is not bool or (
+            length is not None and (type(length) is not int or length < 0)
+        )
+    if isinstance(params, EnumParams):
+        return (
+            not isinstance(params.labels, tuple)
+            or any(not isinstance(label, str) for label in params.labels)
+            or len(set(params.labels)) != len(params.labels)
+        )
+    return False
 
 
 def _compatibility(src: TypeSpec, tgt: TypeSpec) -> tuple[TypeFamily | None, PlanReason | None]:
@@ -280,7 +360,9 @@ def _applicable_rules(
 def _side_plan(
     name: str,
     spec: TypeSpec,
-    confirmed: frozenset[Capability],
+    confirmations: frozenset[CapabilityConfirmation],
+    form: CanonicalForm,
+    rules: PlanNormalizationRules,
     normalization: frozenset[Capability],
 ) -> ColumnSidePlan:
     required = {_STRICT[spec.family][1], *normalization}
@@ -293,14 +375,24 @@ def _side_plan(
         native_rules = (NativeRule.STRIP_FIXED_WIDTH_PADDING,)
     if isinstance(spec.params, TemporalParams) and spec.params.fractional_digits > 6:
         required.add(Capability.NANOSECOND_TIMESTAMP)
-    return ColumnSidePlan(
-        name, spec, frozenset(required), confirmed.intersection(required), native_rules
+    confirmed = frozenset(
+        capability
+        for capability in required
+        if CapabilityConfirmation(capability, spec, form, rules) in confirmations
     )
+    return ColumnSidePlan(name, spec, frozenset(required), confirmed, native_rules)
 
 
-def _unverified(plan: ColumnPlan, *, normalization_requested: bool = False) -> ColumnPlan:
-    if normalization_requested:
-        raise PlanError(PlanReason.NORMALIZATION_UNAVAILABLE, role=plan.role, column_plan=plan)
+def _unverified(
+    plan: ColumnPlan, *, requested_rules: PlanNormalizationRules | None = None
+) -> ColumnPlan:
+    if requested_rules is not None:
+        raise PlanError(
+            PlanReason.NORMALIZATION_UNAVAILABLE,
+            role=plan.role,
+            column_plan=plan,
+            requested_rules=requested_rules,
+        )
     if plan.role is ColumnRole.KEY:
         raise PlanError(PlanReason.UNSUPPORTED_KEY, role=plan.role, column_plan=plan)
     return plan
@@ -341,8 +433,8 @@ def _resolve(
 class Planner:
     """Build immutable plans using full catalogs and caller-confirmed capabilities."""
 
-    source_capabilities: frozenset[Capability] = frozenset()
-    target_capabilities: frozenset[Capability] = frozenset()
+    source_capabilities: frozenset[CapabilityConfirmation] = frozenset()
+    target_capabilities: frozenset[CapabilityConfirmation] = frozenset()
     rules: PlanNormalizationRules = field(default_factory=PlanNormalizationRules)
     key_normalize: bool = False
 
@@ -373,11 +465,11 @@ class Planner:
             else PlanNormalizationRules()
         )
         rules, normalization = _applicable_rules(options, family)
-        left = _side_plan(source.name, src, self.source_capabilities, normalization)
-        right = _side_plan(target.name, tgt, self.target_capabilities, normalization)
         form = (
             CanonicalForm.FLOAT64_ROUNDED if rules.float_digits is not None else _STRICT[family][0]
         )
+        left = _side_plan(source.name, src, self.source_capabilities, form, rules, normalization)
+        right = _side_plan(target.name, tgt, self.target_capabilities, form, rules, normalization)
         if left.missing_capabilities or right.missing_capabilities:
             return _unverified(
                 ColumnPlan(
@@ -386,11 +478,10 @@ class Planner:
                     role,
                     family,
                     ComparisonMode.UNVERIFIED,
-                    form,
-                    form,
                     reason=PlanReason.CAPABILITY_UNAVAILABLE,
+                    candidate_form=form,
                 ),
-                normalization_requested=bool(normalization),
+                requested_rules=rules if normalization else None,
             )
 
         mode = ComparisonMode.NORMALIZED if normalization else ComparisonMode.STRICT

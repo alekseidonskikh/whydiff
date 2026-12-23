@@ -41,7 +41,7 @@ class NormalizationRules(BaseModel):
 class PlanNormalizationRules(BaseModel):
     """Explicit normalization options for the planner."""
 
-    model_config = ConfigDict(frozen=True, strict=True)
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
     timestamp_precision: int | None = Field(default=None, ge=0, le=9)
     decimal_scale: int | None = Field(default=None, ge=0, le=18)

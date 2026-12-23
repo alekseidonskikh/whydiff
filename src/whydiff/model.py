@@ -62,6 +62,8 @@ class IntegerParams:
 
 @dataclass(frozen=True, slots=True)
 class DecimalParams:
+    """A declared precision and scale, or two None values for unconstrained DECIMAL."""
+
     precision: int | None = None
     scale: int | None = None
 

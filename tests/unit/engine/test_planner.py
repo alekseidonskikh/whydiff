@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import FrozenInstanceError, replace
 from itertools import product
+from typing import cast
 
 import pytest
 from hypothesis import given
@@ -14,8 +16,10 @@ from whydiff.dialects.postgres import PostgresDialect
 from whydiff.engine.planner import (
     CanonicalForm,
     Capability,
+    CapabilityConfirmation,
     ColumnRole,
     ComparisonMode,
+    KeyPlan,
     NativeRule,
     PlanError,
     Planner,
@@ -27,17 +31,20 @@ from whydiff.model import (
     CatalogColumn,
     Column,
     DecimalParams,
+    EnumParams,
     FloatParams,
+    IntegerParams,
     NativeFamily,
     NativeType,
     TemporalParams,
     TextParams,
     TypeFamily,
+    TypeSpec,
 )
 from whydiff.normalize.rules import NormalizationRules, PlanNormalizationRules
 
 _ALL = frozenset(Capability)
-_PLANNER = Planner(_ALL, _ALL)
+_NO_RULES = PlanNormalizationRules()
 _DESCRIPTORS = {
     TypeFamily.INTEGER: "BIGINT",
     TypeFamily.DECIMAL: "DECIMAL(20,3)",
@@ -85,6 +92,46 @@ def _hidden(name: str) -> CatalogColumn:
     return CatalogColumn(name, None, readable=False)
 
 
+def _confirm(
+    columns: Sequence[CatalogColumn],
+    rules: PlanNormalizationRules = _NO_RULES,
+    capabilities: frozenset[Capability] = _ALL,
+) -> frozenset[CapabilityConfirmation]:
+    confirmations: set[CapabilityConfirmation] = set()
+    for column in columns:
+        spec = column.type_spec
+        if spec is None or spec.family not in _EXPECTED_FORMS:
+            continue
+        form = _EXPECTED_FORMS[spec.family]
+        if spec.family is TypeFamily.FLOAT and rules.float_digits is not None:
+            form = CanonicalForm.FLOAT64_ROUNDED
+        confirmations.update(CapabilityConfirmation(cap, spec, form, rules) for cap in capabilities)
+    return frozenset(confirmations)
+
+
+def _planner_for(
+    *columns: CatalogColumn,
+    rules: PlanNormalizationRules = _NO_RULES,
+    effective_rules: Sequence[PlanNormalizationRules] = (),
+) -> Planner:
+    confirmations = _confirm(columns)
+    for effective in effective_rules:
+        confirmations |= _confirm(columns, effective)
+    return Planner(confirmations, confirmations, rules=rules)
+
+
+_PLANNER = _planner_for(
+    *(
+        _col("v", descriptor)
+        for descriptor in (
+            *_DESCRIPTORS.values(),
+            "INTEGER",
+            "REAL",
+        )
+    )
+)
+
+
 @pytest.mark.parametrize(("left", "right"), list(product(TypeFamily, repeat=2)))
 def test_compatibility_and_symmetry(left: TypeFamily, right: TypeFamily) -> None:
     src, tgt = _col("left", _DESCRIPTORS[left]), _col("right", _DESCRIPTORS[right])
@@ -113,6 +160,7 @@ def test_compatibility_and_symmetry(left: TypeFamily, right: TypeFamily) -> None
     else:
         assert plan.mode is ComparisonMode.UNVERIFIED
         assert plan.l1 is plan.l2 is None
+        assert plan.candidate_form is None
         reason = (
             PlanReason.INCOMPATIBLE_TYPES
             if left in _EXPECTED_FORMS and right in _EXPECTED_FORMS
@@ -155,7 +203,8 @@ def test_native_types_and_plan_are_immutable() -> None:
     src = CatalogColumn("v", src_spec)
     tgt = _col("V", "UHUGEINT")
     tgt_spec = tgt.type_spec
-    plan = _PLANNER.plan([_col("id"), src], [_col("id"), tgt], ["id"])
+    planner = _planner_for(_col("id"), src, tgt)
+    plan = planner.plan([_col("id"), src], [_col("id"), tgt], ["id"])
     value = plan.column_plans[1]
     assert value.source.type_spec is src_spec
     assert value.target.type_spec is tgt_spec
@@ -169,7 +218,7 @@ def test_native_types_and_plan_are_immutable() -> None:
         (value, "mode", ComparisonMode.UNVERIFIED),
         (value.source.type_spec, "params", None),
         (plan.key, "components", ()),
-        (_PLANNER, "key_normalize", True),
+        (planner, "key_normalize", True),
     ):
         with pytest.raises(FrozenInstanceError):
             setattr(model, attribute, replacement)
@@ -187,7 +236,7 @@ def test_native_float_widening_and_fixed_width_padding(reverse: bool) -> None:
     source, target = [real, padding], [double, text]
     if reverse:
         source, target = target, source
-    planner = replace(_PLANNER, rules=_RULES)
+    planner = _planner_for(*source, *target, rules=_RULES)
     plan = planner.plan(source, target, ["label", "score"])
     label, score = plan.key.components
     assert plan.key.mode is ComparisonMode.STRICT
@@ -244,8 +293,8 @@ def test_native_float_widening_and_fixed_width_padding(reverse: bool) -> None:
 def test_applicable_normalizations(
     src: str, tgt: str, rules: PlanNormalizationRules, requirements: set[Capability]
 ) -> None:
-    planner = replace(_PLANNER, rules=_RULES)
     left, right = _col("v", src), _col("V", tgt)
+    planner = _planner_for(left, right, rules=_RULES, effective_rules=(rules,))
     plan = planner.plan_column(left, right, ColumnRole.VALUE)
     assert plan.mode is ComparisonMode.NORMALIZED and plan.rules == rules
     assert requirements <= plan.source.confirmed_capabilities
@@ -289,7 +338,16 @@ def test_composite_key_opt_in_only_applies_matching_options() -> None:
     src = [_col("id"), _col("area", "TEXT"), _col("score", "DOUBLE"), _col("value", "DECIMAL(7,3)")]
     tgt = [replace(column, name=column.name.upper()) for column in reversed(src)]
     key = ["aReA", "SCORE", "ID"]
-    planner = replace(_PLANNER, rules=_RULES)
+    planner = _planner_for(
+        *src,
+        *tgt,
+        rules=_RULES,
+        effective_rules=(
+            PlanNormalizationRules(decimal_scale=0),
+            PlanNormalizationRules(float_digits=8),
+            PlanNormalizationRules(trim_strings=True, case_insensitive=True),
+        ),
+    )
     strict = planner.plan(src, tgt, key, columns=["value"])
     normalized = replace(planner, key_normalize=True).plan(src, tgt, key, columns=["value"])
     assert [plan.source.name for plan in strict.key.components] == ["area", "score", "id"]
@@ -314,7 +372,8 @@ def test_opt_in_with_no_applicable_rules_keeps_effective_key_strict(
     rules: PlanNormalizationRules,
 ) -> None:
     cols = [_col("id"), _col("label", "VARCHAR")]
-    plan = replace(_PLANNER, key_normalize=True, rules=rules).plan(cols, cols, ["id"])
+    planner = _planner_for(*cols, rules=rules, effective_rules=(rules,))
+    plan = replace(planner, key_normalize=True).plan(cols, cols, ["id"])
     assert plan.key.normalization_requested
     assert plan.key.mode is ComparisonMode.STRICT
 
@@ -331,7 +390,8 @@ def test_timestamp_rule_json_round_trip(payload: str, explicit: int | None) -> N
     assert PlanNormalizationRules.model_validate_json(before.model_dump_json()) == after
     assert after.timestamp_precision == explicit
     nanos, micros = _col("date", "TIMESTAMP_NS"), _col("date", "TIMESTAMP")
-    plan = replace(_PLANNER, rules=after).plan_column(nanos, micros, ColumnRole.VALUE)
+    planner = _planner_for(nanos, micros, rules=after, effective_rules=(after,))
+    plan = planner.plan_column(nanos, micros, ColumnRole.VALUE)
     assert plan.rules.timestamp_precision == explicit
     assert plan.source.type_spec.params == TemporalParams(9)
     assert plan.target.type_spec.params == TemporalParams(6)
@@ -345,10 +405,21 @@ def test_timestamp_precision_must_be_an_integer_in_range(invalid: object) -> Non
         PlanNormalizationRules.model_validate({"timestamp_precision": invalid})
 
 
+@pytest.mark.parametrize("unknown", ["timestamp_precison", "float_precision"])
+def test_planner_rules_reject_unknown_fields(unknown: str) -> None:
+    payload = f'{{"{unknown}": 3}}'
+    with pytest.raises(ValidationError) as exc:
+        PlanNormalizationRules.model_validate_json(payload)
+    assert exc.value.errors()[0]["type"] == "extra_forbidden"
+    assert exc.value.errors()[0]["loc"] == (unknown,)
+    assert NormalizationRules.model_validate_json(payload) == NormalizationRules()
+
+
 @pytest.mark.parametrize("precision", [0, 9])
 def test_timestamp_precision_endpoints_are_explicit_rules(precision: int) -> None:
-    planner = replace(_PLANNER, rules=PlanNormalizationRules(timestamp_precision=precision))
     column = _col("v", "TIMESTAMP_NS")
+    rules = PlanNormalizationRules(timestamp_precision=precision)
+    planner = _planner_for(column, rules=rules, effective_rules=(rules,))
     plan = planner.plan_column(column, column, ColumnRole.VALUE)
     assert plan.mode is ComparisonMode.NORMALIZED and plan.rules.timestamp_precision == precision
 
@@ -357,8 +428,9 @@ def test_enum_label_set_difference_is_separate_from_equality_mode() -> None:
     left = _col("v", "ENUM('one', 'two')")
     reordered = _col("v", "ENUM('two', 'one')")
     different = _col("v", "ENUM('one', 'three')")
-    reordered_plan = _PLANNER.plan_column(left, reordered, ColumnRole.KEY)
-    different_plan = _PLANNER.plan_column(left, different, ColumnRole.VALUE)
+    planner = _planner_for(left, reordered, different)
+    reordered_plan = planner.plan_column(left, reordered, ColumnRole.KEY)
+    different_plan = planner.plan_column(left, different, ColumnRole.VALUE)
     assert reordered_plan.mode is different_plan.mode is ComparisonMode.STRICT
     assert not reordered_plan.enum_label_set_differs
     assert different_plan.enum_label_set_differs
@@ -370,6 +442,8 @@ def test_recognition_alone_does_not_confirm_capabilities() -> None:
     assert plan.compare_as is TypeFamily.INTEGER
     assert plan.mode is ComparisonMode.UNVERIFIED
     assert plan.reason is PlanReason.CAPABILITY_UNAVAILABLE
+    assert plan.l1 is plan.l2 is None
+    assert plan.candidate_form is CanonicalForm.EXACT_DECIMAL
     assert (
         plan.source.required_capabilities
         == plan.target.required_capabilities
@@ -397,11 +471,13 @@ def test_strict_capability_failure_is_side_specific(
     src: str, tgt: str, missing: Capability, swap: bool
 ) -> None:
     left, right = _col("v", src), _col("v", tgt)
-    left_caps, right_caps = _ALL - {missing}, _ALL
+    left_caps, right_caps = _confirm([left], capabilities=_ALL - {missing}), _confirm([right])
     if swap:
         left, right, left_caps, right_caps = right, left, right_caps, left_caps
     plan = Planner(left_caps, right_caps).plan_column(left, right, ColumnRole.VALUE)
     assert plan.mode is ComparisonMode.UNVERIFIED and plan.rules == PlanNormalizationRules()
+    assert plan.l1 is plan.l2 is None
+    assert plan.reason is PlanReason.CAPABILITY_UNAVAILABLE
     incomplete, complete = (plan.target, plan.source) if swap else (plan.source, plan.target)
     assert incomplete.missing_capabilities == {missing}
     assert missing not in incomplete.confirmed_capabilities
@@ -428,32 +504,149 @@ def test_applicable_unavailable_normalization_is_an_error(
     role: ColumnRole, descriptor: str, rule: PlanNormalizationRules, missing: Capability
 ) -> None:
     column = _col("v", descriptor)
-    planner = Planner(_ALL, _ALL - {missing}, rules=rule, key_normalize=True)
+    planner = Planner(
+        _confirm([column], rule),
+        _confirm([column], rule, _ALL - {missing}),
+        rules=rule,
+        key_normalize=True,
+    )
     with pytest.raises(PlanError) as exc:
         planner.plan_column(column, column, role)
     assert exc.value.reason is PlanReason.NORMALIZATION_UNAVAILABLE
+    assert exc.value.requested_rules == rule
     plan = exc.value.column_plan
     assert plan is not None
     assert plan.mode is ComparisonMode.UNVERIFIED
+    assert plan.reason is PlanReason.CAPABILITY_UNAVAILABLE
+    assert plan.l1 is plan.l2 is None
+    assert plan.candidate_form is not None
     assert plan.rules == PlanNormalizationRules()
     assert plan.target.missing_capabilities == {missing}
     assert not plan.source.missing_capabilities
 
 
 def test_strict_key_ignores_unavailable_user_normalization() -> None:
-    planner = Planner(_ALL, _ALL - {Capability.UNICODE_LOWER}, rules=_RULES)
     column = _col("key", "VARCHAR")
+    planner = _planner_for(column, rules=_RULES)
     plan = planner.plan([column], [column], ["key"])
     assert plan.key.mode is ComparisonMode.STRICT
     assert Capability.UNICODE_LOWER not in plan.key.components[0].target.required_capabilities
 
 
 @pytest.mark.parametrize(
+    ("confirmed", "unconfirmed", "operation"),
+    [
+        ("SMALLINT", "BIGINT", Capability.EXACT_INTEGER),
+        ("DECIMAL(12,2)", "DECIMAL(38,2)", Capability.EXACT_DECIMAL),
+        ("DOUBLE", "REAL", Capability.EXACT_FLOAT64),
+        ("TIMESTAMP_MS", "TIMESTAMP_NS", Capability.EXTENDED_TIMESTAMP),
+        ("VARCHAR", "CHAR(12)", Capability.UTF8_TEXT),
+    ],
+)
+def test_confirmations_cover_only_the_exact_native_type(
+    confirmed: str, unconfirmed: str, operation: Capability
+) -> None:
+    supported, other = _col("left", confirmed), _col("right", unconfirmed)
+    evidence = _confirm([supported])
+    planner = Planner(evidence, evidence)
+    assert planner.plan_column(supported, supported, ColumnRole.VALUE).mode is ComparisonMode.STRICT
+    plan = planner.plan_column(supported, other, ColumnRole.VALUE)
+    assert plan.mode is ComparisonMode.UNVERIFIED
+    assert not plan.source.missing_capabilities
+    assert operation in plan.target.missing_capabilities
+    assert not plan.target.confirmed_capabilities
+
+
+@pytest.mark.parametrize(
+    ("descriptor", "confirmed", "requested", "operation"),
+    [
+        ("DECIMAL(38,2)", {"decimal_scale": 0}, {"decimal_scale": 1}, Capability.DECIMAL_ROUNDING),
+        ("DOUBLE", {"float_digits": 8}, {"float_digits": 9}, Capability.FLOAT_ROUNDING),
+        (
+            "TIMESTAMP_NS",
+            {"timestamp_precision": 6},
+            {"timestamp_precision": 8},
+            Capability.TIMESTAMP_TRUNCATION,
+        ),
+        (
+            "VARCHAR",
+            {"case_insensitive": True},
+            {"trim_strings": True, "case_insensitive": True},
+            Capability.UNICODE_LOWER,
+        ),
+    ],
+)
+def test_confirmation_is_scoped_to_the_complete_rule_set(
+    descriptor: str,
+    confirmed: dict[str, object],
+    requested: dict[str, object],
+    operation: Capability,
+) -> None:
+    column = _col("v", descriptor)
+    proved = PlanNormalizationRules.model_validate(confirmed)
+    wanted = PlanNormalizationRules.model_validate(requested)
+    planner = Planner(_confirm([column], proved), _confirm([column], proved), rules=proved)
+    assert planner.plan_column(column, column, ColumnRole.VALUE).mode is ComparisonMode.NORMALIZED
+    planner = replace(planner, rules=wanted, source_capabilities=_confirm([column], wanted))
+    with pytest.raises(PlanError) as exc:
+        planner.plan_column(column, column, ColumnRole.VALUE)
+    assert exc.value.reason is PlanReason.NORMALIZATION_UNAVAILABLE
+    assert exc.value.requested_rules == wanted
+    plan = exc.value.column_plan
+    assert plan is not None
+    assert not plan.source.missing_capabilities
+    assert operation in plan.target.missing_capabilities
+
+
+def test_confirmation_for_a_different_form_cannot_enable_execution() -> None:
+    column = _col("v", "DOUBLE")
+    rules = PlanNormalizationRules(float_digits=8)
+    matching = _confirm([column], rules)
+    different = frozenset(replace(item, form=CanonicalForm.FLOAT64_BITS) for item in matching)
+    with pytest.raises(PlanError) as exc:
+        Planner(matching, different, rules).plan_column(column, column, ColumnRole.VALUE)
+    assert exc.value.reason is PlanReason.NORMALIZATION_UNAVAILABLE
+    plan = exc.value.column_plan
+    assert plan is not None and not plan.target.confirmed_capabilities
+
+
+@pytest.mark.parametrize("l1", [True, False])
+def test_column_model_requires_both_forms_only_for_executable_plans(l1: bool) -> None:
+    strict = _PLANNER.plan_column(_col("v"), _col("v"), ColumnRole.VALUE)
+    unverified = Planner().plan_column(_col("v"), _col("v"), ColumnRole.VALUE)
+    with pytest.raises(ValueError, match="requires confirmed L1 and L2"):
+        replace(strict, l1=None if l1 else strict.l1, l2=strict.l2 if l1 else None)
+    with pytest.raises(ValueError, match="has no executable plan"):
+        form = CanonicalForm.EXACT_DECIMAL
+        replace(unverified, l1=form if l1 else None, l2=None if l1 else form)
+    with pytest.raises(ValueError, match="requires confirmed L1 and L2"):
+        replace(strict, source=unverified.source)
+
+
+@pytest.mark.parametrize(
     "column",
     [
         CatalogColumn("v", parse_type("STRUCT(")),
+        CatalogColumn("v", replace(parse_type("INTEGER"), params=IntegerParams(0))),
+        CatalogColumn("v", replace(parse_type("INTEGER"), params=IntegerParams(-1))),
+        CatalogColumn("v", replace(parse_type("INTEGER"), params=IntegerParams(True))),
+        CatalogColumn(
+            "v", replace(parse_type("INTEGER"), params=IntegerParams(32, signed=cast(bool, 1)))
+        ),
+        CatalogColumn("v", replace(parse_type("DECIMAL(5,2)"), params=None)),
+        CatalogColumn("v", replace(parse_type("DECIMAL(5,2)"), params=DecimalParams(0, 0))),
+        CatalogColumn("v", replace(parse_type("DECIMAL(5,2)"), params=DecimalParams(-1, 0))),
+        CatalogColumn("v", replace(parse_type("DECIMAL(5,2)"), params=DecimalParams(True, 0))),
+        CatalogColumn("v", replace(parse_type("DECIMAL(5,2)"), params=DecimalParams(5, True))),
+        CatalogColumn("v", replace(parse_type("DECIMAL(5,2)"), params=DecimalParams(5, None))),
+        CatalogColumn("v", replace(parse_type("DECIMAL(5,2)"), params=DecimalParams(None, 2))),
         CatalogColumn("v", replace(parse_type("REAL"), params=FloatParams(16))),
         CatalogColumn("v", replace(parse_type("TIMESTAMP"), params=None)),
+        CatalogColumn("v", replace(parse_type("TIMESTAMP"), params=TemporalParams(True))),
+        CatalogColumn("v", replace(parse_type("TIMESTAMP"), params=TemporalParams(-1))),
+        CatalogColumn("v", replace(parse_type("TIMESTAMP"), params=TemporalParams(10))),
+        CatalogColumn("v", replace(parse_type("VARCHAR"), params=TextParams(-1))),
+        CatalogColumn("v", replace(parse_type("ENUM('x')"), params=EnumParams(("x", "x")))),
     ],
 )
 def test_incomplete_type_metadata_never_falls_back_to_text(column: CatalogColumn) -> None:
@@ -461,6 +654,36 @@ def test_incomplete_type_metadata_never_falls_back_to_text(column: CatalogColumn
     assert plan.mode is ComparisonMode.UNVERIFIED
     assert plan.reason is PlanReason.INCOMPLETE_TYPE_METADATA
     assert plan.compare_as is None
+
+
+@pytest.mark.parametrize("params", [DecimalParams(), DecimalParams(100, -2), DecimalParams(3, 5)])
+def test_valid_postgres_decimal_metadata_is_comparable(params: DecimalParams) -> None:
+    pg_numeric = NativeType("postgres", "numeric", ("pg_catalog", "numeric"))
+    spec = TypeSpec(TypeFamily.DECIMAL, pg_numeric, params)
+    column = CatalogColumn("v", spec)
+    plan = _planner_for(column).plan_column(column, column, ColumnRole.VALUE)
+    assert plan.mode is ComparisonMode.STRICT
+    assert plan.source.type_spec.params == params
+
+
+def test_verified_values_exclude_key_components_and_unverified_columns() -> None:
+    columns = [_col("value"), _col("id"), _col("unsupported", "JSON"), _col("partition")]
+    plan = _PLANNER.plan(columns, columns, ["partition", "id"])
+    assert [item.source.name for item in plan.column_plans] == [
+        "value",
+        "id",
+        "unsupported",
+        "partition",
+    ]
+    assert [item.source.name for item in plan.key.components] == ["partition", "id"]
+    assert [item.source.name for item in plan.verified_values] == ["value"]
+    assert [item.source.name for item in plan.unverified_columns] == ["unsupported"]
+    with pytest.raises(ValueError, match="requires executable key components"):
+        KeyPlan(plan.unverified_columns, normalization_requested=False)
+    with pytest.raises(ValueError, match="requires executable key components"):
+        KeyPlan(plan.verified_values, normalization_requested=False)
+    with pytest.raises(ValueError, match="components must be distinct"):
+        KeyPlan(plan.key.components * 2, normalization_requested=False)
 
 
 @pytest.mark.parametrize("role", list(ColumnRole))
