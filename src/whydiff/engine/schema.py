@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from typing import Protocol, TypeVar
 
 from whydiff._validation import InvalidInput, InvalidSchema
 from whydiff.model import TIMESTAMP_FAMILIES, Column, TypeFamily
@@ -56,12 +57,61 @@ def _diagnosis_family(pair: _Pair) -> TypeFamily:
     return TypeFamily.OTHER
 
 
-def _resolve_name(name: str, aliases: Sequence[tuple[str, ...]], *, flag: str) -> int | None:
-    """Resolve an exact name first, then an unambiguous case-insensitive alias."""
+class _NamedColumn(Protocol):
+    @property
+    def name(self) -> str: ...
+
+
+_ColumnT = TypeVar("_ColumnT", bound=_NamedColumn)
+
+
+def _pair_columns(
+    source: Sequence[_ColumnT], target: Sequence[_ColumnT]
+) -> tuple[list[tuple[_ColumnT | None, _ColumnT | None]], set[str]]:
+    """Match names in the full catalogs and retain ambiguous and unmatched entries."""
+    target_by_name = {c.name: c for c in target}
+    matches = {c.name: target_by_name[c.name] for c in source if c.name in target_by_name}
+    exact_targets = {c.name for c in matches.values()}
+    source_groups: dict[str, list[_ColumnT]] = {}
+    target_groups: dict[str, list[_ColumnT]] = {}
+    for c in source:
+        if c.name not in matches:
+            source_groups.setdefault(c.name.lower(), []).append(c)
+    for c in target:
+        if c.name not in exact_targets:
+            target_groups.setdefault(c.name.lower(), []).append(c)
+    ambiguous: set[str] = set()
+    for lname, group in source_groups.items():
+        candidates = target_groups.get(lname, [])
+        if not candidates:
+            continue
+        if len(group) == len(candidates) == 1:
+            matches[group[0].name] = candidates[0]
+        else:
+            ambiguous.update(c.name for c in (*group, *candidates))
+
+    # Keep unmatched columns in the name lookup so an exact name cannot
+    # accidentally select a different, paired column with the same lowercase name.
+    matched_targets = {c.name for c in matches.values()}
+    entries: list[tuple[_ColumnT | None, _ColumnT | None]] = [
+        (c, matches.get(c.name)) for c in source
+    ]
+    entries.extend((None, c) for c in target if c.name not in matched_targets)
+    return entries, ambiguous
+
+
+def _name_matches(name: str, aliases: Sequence[tuple[str, ...]]) -> list[int]:
+    """Find exact matches before considering case-insensitive aliases."""
     matches = [i for i, names in enumerate(aliases) if name in names]
     if not matches:
         lname = name.lower()
         matches = [i for i, names in enumerate(aliases) if any(n.lower() == lname for n in names)]
+    return matches
+
+
+def _resolve_name(name: str, aliases: Sequence[tuple[str, ...]], *, flag: str) -> int | None:
+    """Resolve an exact name first, then an unambiguous case-insensitive alias."""
+    matches = _name_matches(name, aliases)
     if len(matches) > 1:
         candidates = sorted({n for i in matches for n in aliases[i] if n.lower() == name.lower()})
         raise InvalidSchema(
@@ -86,32 +136,7 @@ def _match_columns(
     A selection or exclusion can name either side of a pair. Ignored columns
     do not count as a schema difference even if only one side has them.
     """
-    target_by_name = {c.name: c for c in target}
-    matches = {c.name: target_by_name[c.name] for c in source if c.name in target_by_name}
-    exact_targets = {c.name for c in matches.values()}
-    source_groups: dict[str, list[Column]] = {}
-    target_groups: dict[str, list[Column]] = {}
-    for c in source:
-        if c.name not in matches:
-            source_groups.setdefault(c.name.lower(), []).append(c)
-    for c in target:
-        if c.name not in exact_targets:
-            target_groups.setdefault(c.name.lower(), []).append(c)
-    ambiguous: set[str] = set()
-    for lname, group in source_groups.items():
-        candidates = target_groups.get(lname, [])
-        if not candidates:
-            continue
-        if len(group) == len(candidates) == 1:
-            matches[group[0].name] = candidates[0]
-        else:
-            ambiguous.update(c.name for c in (*group, *candidates))
-
-    # Keep unmatched columns in the name lookup so an exact name cannot
-    # accidentally select a different, paired column with the same lowercase name.
-    matched_targets = {c.name for c in matches.values()}
-    entries: list[tuple[Column | None, Column | None]] = [(c, matches.get(c.name)) for c in source]
-    entries.extend((None, c) for c in target if c.name not in matched_targets)
+    entries, ambiguous = _pair_columns(source, target)
     aliases = [tuple(c.name for c in entry if c is not None) for entry in entries]
     excluded_ids: set[int] = set()
     unknown: list[str] = []

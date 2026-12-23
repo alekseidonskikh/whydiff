@@ -36,3 +36,15 @@ class NormalizationRules(BaseModel):
     )
     trim_strings: bool = Field(default=False, description="Strip leading and trailing spaces.")
     case_insensitive: bool = Field(default=False, description="Lowercase strings.")
+
+
+class PlanNormalizationRules(BaseModel):
+    """Explicit normalization options for the planner."""
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    timestamp_precision: int | None = Field(default=None, ge=0, le=9)
+    decimal_scale: int | None = Field(default=None, ge=0, le=18)
+    float_digits: int | None = Field(default=None, ge=1, le=17)
+    trim_strings: bool = False
+    case_insensitive: bool = False

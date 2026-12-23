@@ -14,7 +14,6 @@ from whydiff.model import (
     FloatParams,
     IntegerParams,
     MapParams,
-    NativeFamily,
     NativeType,
     StructParams,
     TemporalParams,
@@ -42,11 +41,11 @@ _FLOATS = {
 _TIMESTAMPS = {
     "TIMESTAMP_S": 0, "TIMESTAMP_MS": 3, "TIMESTAMP": 6, "DATETIME": 6, "TIMESTAMP_NS": 9,
 }  # fmt: skip
-_SIMPLE: dict[str, TypeFamily | NativeFamily] = {
+_SIMPLE: dict[str, TypeFamily] = {
     "BOOLEAN": TypeFamily.BOOLEAN,
     "DATE": TypeFamily.DATE,
-    "UUID": NativeFamily.UUID,
-    "BLOB": NativeFamily.BINARY,
+    "UUID": TypeFamily.UUID,
+    "BLOB": TypeFamily.BINARY,
     "JSON": TypeFamily.OTHER,
 }
 
@@ -125,14 +124,14 @@ class _TypeParser:
             while self._eat(","):
                 labels.append(self._quoted("'"))
             self._expect(")")
-            return TypeSpec(NativeFamily.ENUM, self._native(first), EnumParams(tuple(labels))), 1
+            return TypeSpec(TypeFamily.ENUM, self._native(first), EnumParams(tuple(labels))), 1
         if name == "MAP":
             self._expect("(")
             key, key_height = self.parse_type(depth + 1)
             self._expect(",")
             value, value_height = self.parse_type(depth + 1)
             self._expect(")")
-            spec = TypeSpec(NativeFamily.MAP, self._native(first), MapParams(key, value))
+            spec = TypeSpec(TypeFamily.MAP, self._native(first), MapParams(key, value))
             return spec, 1 + max(key_height, value_height)
         if name in {"STRUCT", "UNION"}:
             self._expect("(")
@@ -147,9 +146,7 @@ class _TypeParser:
                     break
             self._expect(")")
             if name == "STRUCT":
-                spec = TypeSpec(
-                    NativeFamily.STRUCT, self._native(first), StructParams(tuple(fields))
-                )
+                spec = TypeSpec(TypeFamily.STRUCT, self._native(first), StructParams(tuple(fields)))
                 return spec, height
             return TypeSpec(TypeFamily.OTHER, self._native(first)), height
 
@@ -176,7 +173,7 @@ class _TypeParser:
                 raise ValueError("Type nesting limit exceeded")
             length = None if self._peek() == "]" else self._integer(1, 100_000)
             self._expect("]")
-            spec = TypeSpec(NativeFamily.ARRAY, self._native(first), ArrayParams(spec, length))
+            spec = TypeSpec(TypeFamily.ARRAY, self._native(first), ArrayParams(spec, length))
         return spec, height
 
     def parse(self) -> TypeSpec:

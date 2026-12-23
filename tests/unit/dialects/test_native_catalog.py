@@ -14,7 +14,6 @@ from whydiff.model import (
     FloatParams,
     IntegerParams,
     MapParams,
-    NativeFamily,
     StructParams,
     TemporalParams,
     TextParams,
@@ -38,15 +37,13 @@ from whydiff.model import (
         ("TIMESTAMP", TypeFamily.TIMESTAMP, TemporalParams(6)),
         ("TIMESTAMP_NS", TypeFamily.TIMESTAMP, TemporalParams(9)),
         ("TIMESTAMP WITH TIME ZONE", TypeFamily.TIMESTAMPTZ, TemporalParams(6)),
-        ("UUID", NativeFamily.UUID, None),
-        ("BLOB", NativeFamily.BINARY, None),
-        ("ENUM('a,b', 'it''s', '')", NativeFamily.ENUM, EnumParams(("a,b", "it's", ""))),
+        ("UUID", TypeFamily.UUID, None),
+        ("BLOB", TypeFamily.BINARY, None),
+        ("ENUM('a,b', 'it''s', '')", TypeFamily.ENUM, EnumParams(("a,b", "it's", ""))),
         ("BIGNUM", TypeFamily.OTHER, None),
     ],
 )
-def test_duckdb_scalar_types(
-    descriptor: str, family: TypeFamily | NativeFamily, params: object
-) -> None:
+def test_duckdb_scalar_types(descriptor: str, family: TypeFamily, params: object) -> None:
     spec = parse_type(descriptor)
     assert (spec.family, spec.params, spec.native.descriptor, spec.issue) == (
         family,
@@ -58,7 +55,7 @@ def test_duckdb_scalar_types(
 
 def test_duckdb_nested_quoted_types() -> None:
     spec = parse_type('STRUCT("a,b" INTEGER, "q""x" MAP(VARCHAR, DECIMAL(18,3)[4][]))')
-    assert spec.family is NativeFamily.STRUCT
+    assert spec.family is TypeFamily.STRUCT
     assert isinstance(spec.params, StructParams)
     first, second = spec.params.fields
     assert first[0] == "a,b"
