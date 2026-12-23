@@ -247,10 +247,20 @@ def numeric_evidence(
     )
 
 
-def _decimal_sql(expr: str, scale: int | None) -> str:
+def _decimal_sql(expr: str, scale: int | None, engine: NumericEngine) -> str:
+    native = f"(values (({expr})::text)) as native(t)"
+    if engine is NumericEngine.DUCKDB:
+        # DuckDB can omit the whole-part zero for DECIMAL(p,p).
+        native = f"""(
+          select case when ascii(left(raw, 1)) = 46 then '0' || raw
+                      when ascii(left(raw, 1)) = 45 and ascii(substr(raw, 2, 1)) = 46
+                        then '-0' || substr(raw, 2)
+                      else raw end as t
+          from (values (({expr})::text)) as native_text(raw)
+        ) as native"""
     if scale is None:
         return f"""(select case when position('.' in t) > 0 then rtrim(rtrim(t, '0'), '.')
-                    else t end from (values (({expr})::text)) as native(t))"""
+                    else t end from {native})"""
     # Rounding in the native numeric type can overflow even when the token is
     # representable. Work on its exact decimal digits instead.
     return f"""(
@@ -280,7 +290,7 @@ def _decimal_sql(expr: str, scale: int | None) -> str:
                 select *, original_whole || left(original_frac, {scale}) as units from (
                   select t, split_part(ltrim(t, '-'), '.', 1) as original_whole,
                     split_part(t, '.', 2) as original_frac
-                  from (values (({expr})::text)) as native(t)
+                  from {native}
                 ) decimal_parts
               ) kept
             ) carry_parts
@@ -385,7 +395,7 @@ def numeric_sql(
     if not _form_supported(form, rules):
         raise ValueError("Unsupported numeric canonicalization request")
     if form is CanonicalForm.EXACT_DECIMAL:
-        return _decimal_sql(expr, rules.decimal_scale)
+        return _decimal_sql(expr, rules.decimal_scale, engine)
     value = f"({expr})::double precision"
     finite = (
         _bits_sql("x", engine)

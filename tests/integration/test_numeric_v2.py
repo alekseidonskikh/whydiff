@@ -10,8 +10,11 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
+from hypothesis import HealthCheck, example, given, settings
+from hypothesis import strategies as st
 
 from tests.backends import unique_name
+from tests.float_oracle import bits64, decimal_token, float32, float64, half_up, shortest
 from whydiff.constants import CHECKSUM_MODULUS, LENGTH_SEPARATOR, NULL_TOKEN
 from whydiff.dialects import PostgresDialect
 from whydiff.dialects.numeric import (
@@ -32,6 +35,8 @@ from whydiff.normalize.reference import encode_token, hash_normalized
 from whydiff.normalize.reference_v2.numeric import canonical_numeric
 from whydiff.normalize.rules import PlanNormalizationRules
 
+_DECIMAL_WIDTHS = (4, 9, 18, 38)
+
 
 def engine_for(backend: Any) -> NumericEngine:
     return (
@@ -50,6 +55,13 @@ def observed_session(backend: Any) -> NumericSession:
         str(second),
         int(third) if engine is NumericEngine.POSTGRES else None,
     )
+
+
+def encoded_token_sql(backend: Any, expr: str) -> str:
+    dialect = backend.dialect
+    separator = dialect.literal(LENGTH_SEPARATOR)
+    null = dialect.literal(NULL_TOKEN)
+    return f"coalesce({dialect.byte_length_text_sql(expr)} || {separator} || {expr}, {null})"
 
 
 def test_numeric_parity_and_checksum(backend: Any) -> None:
@@ -83,20 +95,13 @@ def test_numeric_parity_and_checksum(backend: Any) -> None:
         (9223372036854775807, Decimal("9999999999999999999999999999999999.9950")),
     ]
     dialect = backend.dialect
-    separator = dialect.literal(LENGTH_SEPARATOR)
-    null = dialect.literal(NULL_TOKEN)
     for scale in (None, 0, 2, 18):
         rules = PlanNormalizationRules(decimal_scale=scale)
         form = CanonicalForm.EXACT_DECIMAL
         left = numeric_sql("id", engine, form, rules)
         right = numeric_sql("n", engine, form, rules)
 
-        def token(expr: str) -> str:
-            return (
-                f"coalesce({dialect.byte_length_text_sql(expr)} || {separator} || {expr}, {null})"
-            )
-
-        ls, rs = token("a"), token("b")
+        ls, rs = encoded_token_sql(backend, "a"), encoded_token_sql(backend, "b")
         canonical = f"select id, {left} as a, {right} as b from {table}"
         hashed = dialect.hash60_sql("ta || tb")
         per_row = (
@@ -115,6 +120,64 @@ def test_numeric_parity_and_checksum(backend: Any) -> None:
             int(checksum) % CHECKSUM_MODULUS
             == sum(map(hash_normalized, expected)) % CHECKSUM_MODULUS
         )
+
+
+@pytest.mark.postgres
+@pytest.mark.duckdb
+@pytest.mark.parametrize("precision", _DECIMAL_WIDTHS)
+def test_decimal_equal_precision_and_scale(
+    postgres: Any, duckdb_backend: Any, precision: int
+) -> None:
+    # The four precisions reach DuckDB's INT16, INT32, INT64 and INT128 storage.
+    cases = (
+        (None, None, None, None),
+        ("0", "0", "0", "0"),
+        ("0.001", "0.001", "0", "0"),
+        ("-0.001", "-0.001", "0", "0"),
+        ("0.125", "0.125", "0", "0.13"),
+        ("-0.125", "-0.125", "0", "-0.13"),
+        ("0.995", "0.995", "1", "1"),
+        ("-0.995", "-0.995", "-1", "-1"),
+        ("0.9999", "0.9999", "1", "1"),
+        ("-0.9999", "-0.9999", "-1", "-1"),
+    )
+    cross_backend: dict[int | None, list[tuple[int, int]]] = {}
+    for backend in (duckdb_backend, postgres):
+        engine = engine_for(backend)
+        hash_sql = backend.dialect.hash60_sql("token")
+        for native in (f"decimal({precision},{precision})", "decimal(38,4)"):
+            values = ", ".join(
+                f"({i}, {('null' if raw is None else repr(raw))}::{native})"
+                for i, (raw, *_expected) in enumerate(cases)
+            )
+            for index, scale in enumerate((None, 0, 2), 1):
+                rules = PlanNormalizationRules(decimal_scale=scale)
+                rendered = numeric_sql("x", engine, CanonicalForm.EXACT_DECIMAL, rules)
+                transport = numeric_transport_sql("x", engine, TypeFamily.DECIMAL)
+                token = encoded_token_sql(backend, "canonical")
+                query = (
+                    f"select *, {hash_sql} as h from ("
+                    f"select *, {token} as token from ("
+                    f"select id, {transport} as original, {rendered} as canonical "
+                    f"from (values {values}) s(id,x)) canonicalized) encoded"
+                )
+                rows = backend.execute(
+                    f"select *, count(*) over (), sum(h) over () from ({query}) hashed order by id"
+                )
+                expected_hashes = []
+                for (_, raw, text, tok, h, _, _), case in zip(rows, cases, strict=True):
+                    source = None if case[0] is None else Decimal(case[0])
+                    expected = case[index]
+                    assert decode_numeric_transport(raw, engine, TypeFamily.DECIMAL) == source
+                    assert text == expected
+                    assert tok == encode_token(expected)
+                    expected_hashes.append(hash_normalized((expected,)))
+                    assert int(h) == expected_hashes[-1]
+                count, checksum = rows[0][-2:]
+                assert int(count) == len(cases)
+                assert int(checksum) % CHECKSUM_MODULUS == sum(expected_hashes) % CHECKSUM_MODULUS
+                cross_backend.setdefault(scale, []).append((int(count), int(checksum)))
+    assert all(len(set(results)) == 1 for results in cross_backend.values())
 
 
 def test_postgres_numeric_full_width_carry_and_typmods(postgres: Any) -> None:
@@ -366,3 +429,136 @@ def test_shortest_sql_before_half_up(backend: Any) -> None:
     assert rows[-1][1] == "-13e-4"
     if engine is NumericEngine.DUCKDB:
         assert rows[-1][0] == "-0.00125"
+
+
+# Every example executes stateless SELECTs on the same connection.
+_SQL_PROPERTY = settings(
+    max_examples=24,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+_DECIMAL_SCALES = st.one_of(st.none(), st.integers(0, 18))
+
+
+@st.composite
+def integer_cases(draw: st.DrawFn) -> tuple[str, int | None]:
+    native, width = draw(st.sampled_from((("smallint", 16), ("integer", 32), ("bigint", 64))))
+    limit = 1 << (width - 1)
+    value = draw(
+        st.one_of(
+            st.sampled_from((None, -limit, -1, 0, 1, limit - 1)),
+            st.integers(-limit, limit - 1),
+        )
+    )
+    return native, value
+
+
+@st.composite
+def decimal_cases(draw: st.DrawFn) -> tuple[str, Decimal | None]:
+    precision = draw(st.one_of(st.sampled_from(_DECIMAL_WIDTHS), st.integers(1, 38)))
+    scale = draw(st.one_of(st.just(precision), st.integers(0, precision)))
+    limit = 10**precision - 1
+    coefficient = draw(
+        st.one_of(
+            st.sampled_from((None, -limit, -5, -1, 0, 1, 5, limit)),
+            st.integers(-limit, limit),
+        )
+    )
+    value = None if coefficient is None else Decimal(f"{coefficient}e-{scale}")
+    return f"decimal({precision},{scale})", value
+
+
+def assert_exact_numeric_sql(
+    backend: Any,
+    family: TypeFamily,
+    native: str,
+    original: int | Decimal | None,
+    scale: int | None,
+) -> None:
+    engine = engine_for(backend)
+    form = CanonicalForm.EXACT_DECIMAL
+    rules = PlanNormalizationRules(decimal_scale=scale)
+    transport = numeric_transport_sql("x", engine, family)
+    canonical = numeric_sql("x", engine, form, rules)
+    if isinstance(original, Decimal):
+        # DuckDB's DECIMAL(p,p) text parser requires fixed notation for some inputs.
+        number = f"'{original:f}'"
+    else:
+        number = "null" if original is None else f"'{original}'"
+    ((raw, token),) = backend.execute(
+        f"select {transport}, {canonical} from (values ({number}::{native})) s(x)"
+    )
+    assert decode_numeric_transport(raw, engine, family) == original
+    assert token == canonical_numeric(original, form, rules)
+
+
+@_SQL_PROPERTY
+@given(case=integer_cases(), scale=_DECIMAL_SCALES)
+def test_integer_sql_property(
+    backend: Any, case: tuple[str, int | None], scale: int | None
+) -> None:
+    native, original = case
+    assert_exact_numeric_sql(backend, TypeFamily.INTEGER, native, original, scale)
+
+
+@_SQL_PROPERTY
+@given(case=decimal_cases(), scale=_DECIMAL_SCALES)
+@example(case=("decimal(9,9)", Decimal("-5e-9")), scale=None)
+def test_decimal_sql_property(
+    backend: Any, case: tuple[str, Decimal | None], scale: int | None
+) -> None:
+    native, original = case
+    assert_exact_numeric_sql(backend, TypeFamily.DECIMAL, native, original, scale)
+
+
+@st.composite
+def midpoint_cases(draw: st.DrawFn) -> tuple[str, float]:
+    factor = 5**17
+    odd_multiple = 2 * draw(st.integers((1 << 52) // factor + 1, ((1 << 53) - 1) // factor - 1)) + 1
+    odd = odd_multiple * factor
+    # Pick the even mantissa whose rounding interval contains this endpoint.
+    mantissa = (odd + (1 if odd % 4 == 3 else -1)) // 2
+    shift = draw(st.integers(1, 76))
+    value = math.ldexp(float(mantissa), shift + 1)
+    return "double precision", -value if draw(st.booleans()) else value
+
+
+_FLOAT_CASES = st.one_of(
+    st.integers(0, 0xFFFFFFFF).map(lambda b: ("real", float32(b))),
+    st.integers(0, 0xFFFFFFFFFFFFFFFF).map(lambda b: ("double precision", float64(b))),
+    st.sampled_from([1, 0x007FFFFF, 0x00800000, 0x7F7FFFFF]).map(lambda b: ("real", float32(b))),
+    st.sampled_from([1, 0x000FFFFFFFFFFFFF, 0x0010000000000000, 0x7FEFFFFFFFFFFFFF]).map(
+        lambda b: ("double precision", float64(b))
+    ),
+    midpoint_cases(),
+)
+
+
+@_SQL_PROPERTY
+@given(case=_FLOAT_CASES, digits=st.integers(1, 17))
+def test_float_sql_property(backend: Any, case: tuple[str, float], digits: int) -> None:
+    engine = engine_for(backend)
+    if engine is NumericEngine.POSTGRES:
+        backend.execute("set extra_float_digits = 3")
+    native, original = case
+    transport = numeric_transport_sql("x", engine, TypeFamily.FLOAT)
+    strict = numeric_sql("x", engine, CanonicalForm.FLOAT64_BITS, PlanNormalizationRules())
+    corrected = float_shortest_sql("x::double precision", engine)
+    rounded = numeric_sql(
+        "x", engine, CanonicalForm.FLOAT64_ROUNDED, PlanNormalizationRules(float_digits=digits)
+    )
+    ((raw, b, text, rounded_text),) = backend.execute(
+        f"select {transport}, {strict}, {corrected}, {rounded} "
+        f"from (values ({_finite_text(original)}::{native})) s(x)"
+    )
+    fetched = decode_numeric_transport(raw, engine, TypeFamily.FLOAT)
+    assert isinstance(fetched, float)
+    if math.isnan(original):
+        assert math.isnan(fetched)
+    else:
+        assert bits64(fetched) == bits64(original)
+    expected = shortest(original)
+    assert decimal_token(Decimal(repr(original))) == expected
+    assert decimal_token(Decimal(text)) == expected
+    assert b == canonical_numeric(original, CanonicalForm.FLOAT64_BITS, PlanNormalizationRules())
+    assert rounded_text == half_up(expected, digits)

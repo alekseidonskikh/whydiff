@@ -435,6 +435,9 @@ current implementation is not an exact cross-database comparison:
   Timestamp normalization currently keeps at most six fractional digits.
   The current normalization can also lose the era of dates before the
   common era and the sub-microsecond precision of nanosecond timestamps.
+- Comparisons involving DuckDB 2.0.1 can report equal decimal values as
+  different when a `DECIMAL(p,p)` column is compared with another decimal
+  type or a PostgreSQL column. The database text can differ by a leading zero.
 - `--decimal-scale`, `--float-digits`, `--timestamp-precision`, `--trim` and
   `--ignore-case` change the meaning of equality. Key values are normalized
   too; there is not yet a separate strict key policy.
