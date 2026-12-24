@@ -437,7 +437,12 @@ current implementation is not an exact cross-database comparison:
   common era and the sub-microsecond precision of nanosecond timestamps.
 - Comparisons involving DuckDB 2.0.1 can report equal decimal values as
   different when a `DECIMAL(p,p)` column is compared with another decimal
-  type or a PostgreSQL column. The database text can differ by a leading zero.
+  type or a PostgreSQL column. The database text can differ by a leading
+  zero. Without rounding, the current normalization can also produce an
+  empty token for zero in a DuckDB `DECIMAL(p,p)` column.
+- Equal `DOUBLE` values in PostgreSQL and DuckDB can produce a false
+  `DIFFERENT` because the databases can render the same binary64 value
+  as different decimal strings.
 - `--decimal-scale`, `--float-digits`, `--timestamp-precision`, `--trim` and
   `--ignore-case` change the meaning of equality. Key values are normalized
   too; there is not yet a separate strict key policy.
