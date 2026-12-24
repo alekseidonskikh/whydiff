@@ -8,7 +8,7 @@ settings decide what "canonical" means. They are reported with every diff.
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from whydiff import defaults
 
@@ -48,3 +48,10 @@ class PlanNormalizationRules(BaseModel):
     float_digits: int | None = Field(default=None, ge=1, le=17)
     trim_strings: bool = False
     case_insensitive: bool = False
+    ascii_case_insensitive: bool = False
+
+    @model_validator(mode="after")
+    def _exclusive_case_modes(self) -> PlanNormalizationRules:
+        if self.case_insensitive and self.ascii_case_insensitive:
+            raise ValueError("ASCII and Unicode lowercase modes are mutually exclusive")
+        return self
