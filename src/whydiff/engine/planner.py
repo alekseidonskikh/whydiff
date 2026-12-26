@@ -102,6 +102,7 @@ class PlanReason(StrEnum):
     UNSUPPORTED_TYPE = "unsupported_type"
     INCOMPLETE_TYPE_METADATA = "incomplete_type_metadata"
     CAPABILITY_UNAVAILABLE = "capability_unavailable"
+    PROJECTION_TOO_WIDE = "projection_too_wide"
     UNSUPPORTED_KEY = "unsupported_key"
     NORMALIZATION_UNAVAILABLE = "normalization_unavailable"
     NO_KEY = "no_key"

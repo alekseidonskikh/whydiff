@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import replace
 
 import pytest
@@ -13,6 +14,7 @@ from whydiff.dialects.text_boolean import (
     TextBooleanSession,
     decode_text_boolean_transport,
     text_boolean_evidence,
+    text_boolean_projection_sql,
     text_boolean_sql,
 )
 from whydiff.engine.planner import (
@@ -133,15 +135,70 @@ def test_catalog_scope_does_not_inherit_family_evidence(spec: TypeSpec) -> None:
     assert not result.confirmations
 
 
-def test_unverified_unicode_cannot_inherit_ascii_confirmation() -> None:
+@pytest.mark.parametrize("trim", [False, True])
+def test_unverified_unicode_cannot_inherit_ascii_confirmation(trim: bool) -> None:
+    rules = PlanNormalizationRules(trim_strings=trim, case_insensitive=True)
     ascii_evidence = text_boolean_evidence(_DUCK_SESSION, _VARCHAR, _TEXT, _ASCII)
     assert ascii_evidence.l1.status is ascii_evidence.l2.status is PhaseStatus.VERIFIED
     for session, spec in [(_DUCK_SESSION, _VARCHAR), (_PG_SESSION, _BPCHAR)]:
-        unicode = text_boolean_evidence(session, spec, _TEXT, _UNICODE)
+        unicode = text_boolean_evidence(session, spec, _TEXT, rules)
         assert unicode.l1.issue is PhaseIssue.UNICODE_LOWER
         assert not unicode.confirmations
         with pytest.raises(ValueError, match="Unicode lowercase SQL"):
-            text_boolean_sql('"value"', session.engine, spec, _TEXT, _UNICODE)
+            text_boolean_sql('"value"', session.engine, spec, _TEXT, rules)
+
+
+@pytest.mark.parametrize("trim", [False, True])
+def test_unicode_l2_requires_reviewed_reference_version(
+    monkeypatch: pytest.MonkeyPatch, trim: bool
+) -> None:
+    rules = PlanNormalizationRules(trim_strings=trim, case_insensitive=True)
+    monkeypatch.setattr(unicodedata, "unidata_version", "15.0.0")
+    reviewed = text_boolean_evidence(_DUCK_SESSION, _VARCHAR, _TEXT, rules)
+    assert reviewed.l1.issue is PhaseIssue.UNICODE_LOWER
+    assert reviewed.l2.status is PhaseStatus.VERIFIED
+    assert not reviewed.confirmations
+
+    monkeypatch.setattr(unicodedata, "unidata_version", "16.0.0")
+    unknown = text_boolean_evidence(_DUCK_SESSION, _VARCHAR, _TEXT, rules)
+    assert unknown.l1.issue is PhaseIssue.UNICODE_LOWER
+    assert unknown.l2.status is PhaseStatus.NOT_VERIFIED
+    assert unknown.l2.issue is PhaseIssue.UNICODE_REFERENCE_VERSION
+    assert not unknown.confirmations
+
+
+@pytest.mark.parametrize("transport", [False, True])
+@pytest.mark.parametrize(
+    ("binary", "bytea_output", "fits"), [(False, "hex", 12), (True, None, 25), (False, "escape", 6)]
+)
+def test_postgres_projection_checks_full_datarow(
+    binary: bool, bytea_output: str | None, fits: int, transport: bool
+) -> None:
+    spec = TypeSpec(
+        TypeFamily.TEXT,
+        NativeType(
+            "postgres", "character varying(10485760)", ("pg_catalog", "varchar"), 10_485_764
+        ),
+        TextParams(10_485_760),
+    )
+    session = replace(_PG_SESSION, bytea_output=bytea_output)
+    evidence = text_boolean_evidence(session, spec, _TEXT, _STRICT)
+    assert evidence.l1.status is evidence.l2.status is PhaseStatus.VERIFIED
+    fields = [(f'"col{i}"', spec, _TEXT, _STRICT) for i in range(fits + 1)]
+    assert (
+        len(text_boolean_projection_sql(fields[:-1], session, binary=binary, transport=transport))
+        == fits
+    )
+    with pytest.raises(PlanError) as error:
+        text_boolean_projection_sql(fields, session, binary=binary, transport=transport)
+    assert error.value.reason is PlanReason.PROJECTION_TOO_WIDE
+
+
+def test_postgres_text_projection_needs_observed_bytea_output() -> None:
+    columns = [('"value"', _BPCHAR, _TEXT, _STRICT)]
+    with pytest.raises(PlanError) as error:
+        text_boolean_projection_sql(columns, _PG_SESSION)
+    assert error.value.reason is PlanReason.CAPABILITY_UNAVAILABLE
 
 
 def test_booleans_have_distinct_form_and_transport() -> None:

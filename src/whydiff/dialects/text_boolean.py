@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import sys
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
-from whydiff.engine.planner import CanonicalForm, Capability, CapabilityConfirmation
+from whydiff.engine.planner import (
+    CanonicalForm,
+    Capability,
+    CapabilityConfirmation,
+    PlanError,
+    PlanReason,
+)
 from whydiff.model import TextParams, TypeFamily, TypeSpec
 from whydiff.normalize.rules import PlanNormalizationRules
 
@@ -16,6 +23,7 @@ _PG_BUILD = (
     "compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit"
 )
 _MAX_PG_CHARACTERS = 10_485_760
+_PG_MAX_ALLOC_SIZE = (1 << 30) - 1
 _BUILDS = {"postgres": ("160016", _PG_BUILD), "duckdb": ("v2.0.1", "8d78114e90")}
 _TRANSPORT_BUILDS = {"postgres": "psycopg 3.3.9/binary/180006", "duckdb": "duckdb 2.0.1"}
 
@@ -76,6 +84,7 @@ class TextBooleanSession:
     reviewed_build: bool = False
     reviewed_sql_primitives: bool = False
     reviewed_transport: bool = False
+    bytea_output: str | None = None
 
 
 def text_boolean_session_sql(engine: TextBooleanEngine) -> str:
@@ -83,7 +92,8 @@ def text_boolean_session_sql(engine: TextBooleanEngine) -> str:
         return (
             "select pg_catalog.current_setting('server_version_num'), pg_catalog.version(), "
             "pg_catalog.current_setting('server_encoding'), "
-            "pg_catalog.current_setting('client_encoding')"
+            "pg_catalog.current_setting('client_encoding'), "
+            "pg_catalog.current_setting('bytea_output')"
         )
     return "pragma version"
 
@@ -199,13 +209,14 @@ def text_boolean_evidence(
         issue = _not_verified(PhaseIssue.BUILD)
         return TextBooleanEvidence(issue, issue)
 
-    params = spec.params
-    postgres_text = session.engine is TextBooleanEngine.POSTGRES and isinstance(params, TextParams)
+    text_params = spec.params if isinstance(spec.params, TextParams) else None
+    postgres_params = text_params if session.engine is TextBooleanEngine.POSTGRES else None
+    postgres_text = postgres_params is not None
     if postgres_text and session.server_encoding != "UTF8":
         issue = _not_verified(PhaseIssue.SERVER_ENCODING)
         return TextBooleanEvidence(issue, issue)
-    unbounded_postgres = postgres_text and isinstance(params, TextParams) and params.length is None
-    strips_padding = isinstance(params, TextParams) and params.fixed_width
+    unbounded_postgres = postgres_params is not None and postgres_params.length is None
+    strips_padding = text_params is not None and text_params.fixed_width
     postgres_size_limit = unbounded_postgres and (
         strips_padding or rules.trim_strings or rules.ascii_case_insensitive
     )
@@ -217,7 +228,7 @@ def text_boolean_evidence(
         return TextBooleanEvidence(l1, l2)
 
     operations = {Capability.BOOLEAN if form is CanonicalForm.BOOLEAN else Capability.UTF8_TEXT}
-    if isinstance(params, TextParams) and params.fixed_width:
+    if strips_padding:
         operations.add(Capability.FIXED_WIDTH_PADDING)
     if rules.trim_strings:
         operations.add(Capability.ASCII_TRIM)
@@ -237,7 +248,7 @@ def text_boolean_sql(
     form: CanonicalForm,
     rules: PlanNormalizationRules,
 ) -> str:
-    """Project canonical bytes after the caller has checked plan confirmations."""
+    """Compile one canonical field for a checked projection."""
     if not _supported_type(engine, spec) or not _supported_request(spec, form, rules):
         raise ValueError("Unsupported text or boolean canonicalization request")
     if rules.case_insensitive:
@@ -250,14 +261,14 @@ def text_boolean_sql(
         # The PostgreSQL bpchar-to-text cast removes native trailing padding.
         value = f"({expr})::pg_catalog.text" if postgres else f"({expr})"
         if rules.trim_strings:
-            trim = "pg_catalog.btrim" if postgres else "trim"
+            trim = "pg_catalog.btrim" if postgres else "system.main.trim"
             value = f"{trim}({value}, ' ')"
         if rules.ascii_case_insensitive:
-            translate = "pg_catalog.translate" if postgres else "translate"
+            translate = "pg_catalog.translate" if postgres else "system.main.translate"
             value = (
                 f"{translate}({value}, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
             )
-    return f"pg_catalog.convert_to({value}, 'UTF8')" if postgres else f"encode({value})"
+    return f"pg_catalog.convert_to({value}, 'UTF8')" if postgres else f"system.main.encode({value})"
 
 
 def text_boolean_transport_sql(expr: str, engine: TextBooleanEngine, spec: TypeSpec) -> str:
@@ -268,6 +279,67 @@ def text_boolean_transport_sql(expr: str, engine: TextBooleanEngine, spec: TypeS
         send = "bpcharsend" if spec.params.fixed_width else "textsend"
         return f"pg_catalog.{send}(({expr}))"
     return expr
+
+
+def _postgres_data_row_size(
+    specs: Sequence[TypeSpec], *, binary: bool, bytea_output: str | None, transport: bool
+) -> int:
+    # DataRow contains an Int16 column count and an Int32 length per field.
+    size = 2 + 4 * len(specs)
+    for spec in specs:
+        params = spec.params
+        if isinstance(params, TextParams) and params.length is not None:
+            size += _postgres_bytea_size(4 * params.length, binary, bytea_output)
+        elif spec.family is TypeFamily.BOOLEAN:
+            size += 1 if transport else _postgres_bytea_size(1, binary, bytea_output)
+        else:
+            raise PlanError(PlanReason.CAPABILITY_UNAVAILABLE)
+    return size
+
+
+def _postgres_bytea_size(size: int, binary: bool, bytea_output: str | None) -> int:
+    if binary:
+        return size
+    if bytea_output == "hex":
+        return 2 + 2 * size  # The hex prefix precedes two digits per byte.
+    if bytea_output == "escape":
+        return 4 * size  # A non-printable byte may occupy a four-byte octal escape.
+    raise PlanError(PlanReason.CAPABILITY_UNAVAILABLE)
+
+
+def text_boolean_projection_sql(
+    columns: Sequence[tuple[str, TypeSpec, CanonicalForm, PlanNormalizationRules]],
+    session: TextBooleanSession,
+    *,
+    binary: bool = False,
+    transport: bool = False,
+) -> tuple[str, ...]:
+    """Compile all fields of one result row using the execution cursor's format.
+
+    The caller supplies the complete result projection. The cursor and observed
+    bytea_output must match at execution time.
+    """
+    for _, spec, form, rules in columns:
+        if not text_boolean_evidence(session, spec, form, rules).confirmations:
+            raise PlanError(PlanReason.CAPABILITY_UNAVAILABLE)
+    if session.engine is TextBooleanEngine.POSTGRES:
+        size = _postgres_data_row_size(
+            [spec for _, spec, _, _ in columns],
+            binary=binary,
+            bytea_output=session.bytea_output,
+            transport=transport,
+        )
+        # StringInfo also needs one byte for its trailing NUL.
+        if size >= _PG_MAX_ALLOC_SIZE:
+            raise PlanError(PlanReason.PROJECTION_TOO_WIDE)
+    if transport:
+        return tuple(
+            text_boolean_transport_sql(expr, session.engine, spec) for expr, spec, _, _ in columns
+        )
+    return tuple(
+        text_boolean_sql(expr, session.engine, spec, form, rules)
+        for expr, spec, form, rules in columns
+    )
 
 
 def decode_text_boolean_transport(

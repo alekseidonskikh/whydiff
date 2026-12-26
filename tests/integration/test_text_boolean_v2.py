@@ -17,6 +17,7 @@ from whydiff.dialects.text_boolean import (
     TextBooleanSession,
     decode_text_boolean_transport,
     text_boolean_evidence,
+    text_boolean_projection_sql,
     text_boolean_session_sql,
     text_boolean_sql,
     text_boolean_transport_sql,
@@ -255,12 +256,36 @@ def test_duckdb_collations_do_not_change_ascii_or_characterwise_lower(duckdb_bac
     assert canonical_text("İSTANBUL", unicode_lower=True) == "i\u0307stanbul".encode()
 
 
+@pytest.mark.duckdb
+@pytest.mark.parametrize("signature", ["trim(a, b)", "translate(a, b, c)", "encode(a)"])
+def test_duckdb_user_macros_do_not_shadow_canonicalization(
+    duckdb_backend: Any, signature: str
+) -> None:
+    duckdb_backend.execute(f"create macro {signature} as 'X'")
+    spec = parse_type("VARCHAR")
+    expr = text_boolean_sql("' Ab '", _DUCK, spec, _TEXT, _MODES[-1])
+    assert duckdb_backend.execute(f"select {expr}") == [(b"ab",)]
+
+
+def test_normalized_keys_preserve_colliding_rows(backend: Any) -> None:
+    engine = _engine(backend)
+    spec = _pg_text("varchar", 8) if engine is _PG else parse_type("VARCHAR")
+    canonical = text_boolean_sql("raw", engine, spec, _TEXT, _MODES[-1])
+    strict = text_boolean_sql("raw", engine, spec, _TEXT, _MODES[0])
+    raw = "(values ('A'::varchar(8)), ('a '::varchar(8))) as t(raw)"
+    assert backend.execute(f"select {strict}, count(*) from {raw} group by 1 order by 1") == [
+        (b"A", 1),
+        (b"a ", 1),
+    ]
+    assert backend.execute(f"select {canonical}, count(*) from {raw} group by 1") == [(b"a", 2)]
+
+
 @pytest.mark.postgres
 @pytest.mark.duckdb
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("fixed_width", [False, True])
 @pytest.mark.parametrize("rules", _MODES)
-def test_cross_db_text_keys(
+def test_cross_db_text_sql_parity(
     postgres: Any,
     duckdb_backend: Any,
     reverse: bool,
@@ -270,29 +295,6 @@ def test_cross_db_text_keys(
     pg_spec = _pg_text("bpchar" if fixed_width else "varchar", 16)
     pg_cast = "char(16)" if fixed_width else "varchar(16)"
     duck_spec = parse_type("VARCHAR")
-    pg_side = (_observed_session(postgres, _PG), pg_spec)
-    duck_side = (_observed_session(duckdb_backend, _DUCK), duck_spec)
-    (source, src), (target, tgt) = (duck_side, pg_side) if reverse else (pg_side, duck_side)
-    source_caps, target_caps = [
-        frozenset().union(
-            *(
-                text_boolean_evidence(session, spec, _TEXT, rule).confirmations
-                for rule in (_MODES[0], rules)
-            )
-        )
-        for session, spec in ((source, src), (target, tgt))
-    ]
-    if source_caps and target_caps:
-        columns = ([CatalogColumn("v", src)], [CatalogColumn("v", tgt)])
-        strict = (
-            Planner(source_caps, target_caps, rules=rules).plan(*columns, ["v"]).key.components[0]
-        )
-        assert strict.mode is ComparisonMode.STRICT and strict.rules == _MODES[0]
-        opted_in = Planner(source_caps, target_caps, rules=rules, key_normalize=True).plan(
-            *columns, ["v"]
-        )
-        assert opted_in.key.components[0].rules == rules
-        rules = opted_in.key.components[0].rules
     for left, right, strict_equal, trim_equal, ascii_equal in (
         ("é😀", "é😀", True, True, True),
         ("A   ", "A   ", not fixed_width, True, False),
@@ -329,6 +331,56 @@ def test_cross_db_text_keys(
         )
 
 
+@pytest.mark.postgres
+@pytest.mark.duckdb
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("fixed_width", [False, True])
+def test_cross_db_text_key_plan(
+    postgres: Any, duckdb_backend: Any, reverse: bool, fixed_width: bool
+) -> None:
+    rules = _MODES[-1]
+    pg_spec = _pg_text("bpchar" if fixed_width else "varchar", 16)
+    pg_side = (_observed_session(postgres, _PG), pg_spec)
+    duck_side = (_observed_session(duckdb_backend, _DUCK), parse_type("VARCHAR"))
+    (source, src), (target, tgt) = (duck_side, pg_side) if reverse else (pg_side, duck_side)
+    source_evidence, target_evidence = [
+        [text_boolean_evidence(session, spec, _TEXT, rule) for rule in (_MODES[0], rules)]
+        for session, spec in ((source, src), (target, tgt))
+    ]
+    if any(evidence.l1.issue is PhaseIssue.BUILD for evidence in source_evidence + target_evidence):
+        pytest.skip("Positive text key plan requires a reviewed backend build")
+    for evidence in source_evidence + target_evidence:
+        assert evidence.l1.status is evidence.l2.status is PhaseStatus.VERIFIED
+        assert evidence.confirmations
+    source_caps = source_evidence[0].confirmations | source_evidence[1].confirmations
+    target_caps = target_evidence[0].confirmations | target_evidence[1].confirmations
+    columns = ([CatalogColumn("v", src)], [CatalogColumn("v", tgt)])
+    strict = Planner(source_caps, target_caps, rules=rules).plan(*columns, ["v"]).key.components[0]
+    assert strict.mode is ComparisonMode.STRICT and strict.rules == _MODES[0]
+    normalized = (
+        Planner(source_caps, target_caps, rules=rules, key_normalize=True)
+        .plan(*columns, ["v"])
+        .key.components[0]
+    )
+    assert normalized.mode is ComparisonMode.NORMALIZED and normalized.rules == rules
+    assert normalized.l1 is normalized.l2 is _TEXT
+
+    pg_type = "char(16)" if fixed_width else "varchar(16)"
+    for backend, session, spec, cast in (
+        (postgres, pg_side[0], pg_spec, pg_type),
+        (duckdb_backend, duck_side[0], duck_side[1], "varchar"),
+    ):
+        projection = [("v", spec, _TEXT, normalized.rules)]
+        (l1,) = text_boolean_projection_sql(projection, session)
+        (l2,) = text_boolean_projection_sql(projection, session, transport=True)
+        row = f"(select ' Ab '::{cast} as v) as t"
+        ((canonical,),) = backend.execute(f"select {l1} from {row}")
+        ((raw,),) = backend.execute(f"select {l2} from {row}")
+        assert canonical == b"ab"
+        native = decode_text_boolean_transport(raw, session.engine, spec)
+        assert native == (" Ab ".ljust(16) if session.engine is _PG and fixed_width else " Ab ")
+
+
 def _catalog(backend: Any, ref: TableRef) -> Sequence[TypeSpec]:
     dialect = backend.dialect
     columns = dialect.catalog_columns_from_rows(backend.execute(dialect.catalog_columns_query(ref)))
@@ -341,12 +393,12 @@ def _observed_session(backend: Any, engine: TextBooleanEngine) -> TextBooleanSes
         import psycopg
         from psycopg import pq
 
-        server_encoding, client_encoding = settings
+        server_encoding, client_encoding, bytea_output = settings
         transport = f"psycopg {psycopg.__version__}/{pq.__impl__}/{pq.version()}"
     else:
         import duckdb
 
-        server_encoding = client_encoding = None
+        server_encoding = client_encoding = bytea_output = None
         transport = f"duckdb {duckdb.__version__}"
     return TextBooleanSession(
         engine,
@@ -358,6 +410,7 @@ def _observed_session(backend: Any, engine: TextBooleanEngine) -> TextBooleanSes
         reviewed_build=True,
         reviewed_sql_primitives=True,
         reviewed_transport=True,
+        bytea_output=bytea_output,
     )
 
 
