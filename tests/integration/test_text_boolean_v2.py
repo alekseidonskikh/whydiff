@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -7,7 +8,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from tests.backends import NULL_MARK, unique_name
+from tests.backends import NULL_MARK, PsycopgBackend, unique_name
 from whydiff.dialects.duckdb import DuckDBDialect
 from whydiff.dialects.duckdb_catalog import parse_type
 from whydiff.dialects.text_boolean import (
@@ -31,6 +32,9 @@ from whydiff.normalize.rules import PlanNormalizationRules
 _PG = TextBooleanEngine.POSTGRES
 _DUCK = TextBooleanEngine.DUCKDB
 _TEXT = CanonicalForm.UTF8_TEXT
+_PG_BOOL = TypeSpec(
+    TypeFamily.BOOLEAN, NativeType("postgres", "boolean", ("pg_catalog", "bool"), -1)
+)
 _MODES = [
     PlanNormalizationRules(trim_strings=trim, ascii_case_insensitive=lower)
     for trim in (False, True)
@@ -209,11 +213,7 @@ def test_text_sql_python_properties(
 
 def test_boolean_sql_and_independent_driver_values(backend: Any) -> None:
     engine = _engine(backend)
-    spec = (
-        TypeSpec(TypeFamily.BOOLEAN, NativeType("postgres", "boolean", ("pg_catalog", "bool"), -1))
-        if engine is _PG
-        else parse_type("BOOLEAN")
-    )
+    spec = _PG_BOOL if engine is _PG else parse_type("BOOLEAN")
     canonical = text_boolean_sql("v", engine, spec, CanonicalForm.BOOLEAN, _MODES[0])
     transport = text_boolean_transport_sql("v", engine, spec)
     rows = backend.execute(
@@ -224,6 +224,69 @@ def test_boolean_sql_and_independent_driver_values(backend: Any) -> None:
         value = decode_text_boolean_transport(raw, engine, spec)
         assert value is expected
         assert actual == canonical_boolean(expected)
+
+
+@pytest.mark.postgres
+def test_postgres_boolean_uses_native_truth_values_with_custom_equality(postgres: Any) -> None:
+    schema = unique_name("d3b_bool_equality")
+    postgres.execute("begin")
+    try:
+        postgres.execute(f"create schema {schema}")
+        postgres.execute(
+            f"create function {schema}.other_equality(boolean, boolean) returns boolean "
+            "language sql immutable strict as 'select not ($1 operator(pg_catalog.=) $2)'"
+        )
+        postgres.execute(
+            f"create operator {schema}.= (leftarg = boolean, rightarg = boolean, "
+            f"function = {schema}.other_equality)"
+        )
+        postgres.execute(f"set local search_path to {schema}, pg_catalog")
+        assert postgres.execute("select true = true, false = false, null::boolean = true") == [
+            (False, False, None)
+        ]
+        canonical = text_boolean_sql("v", _PG, _PG_BOOL, CanonicalForm.BOOLEAN, _MODES[0])
+        transport = text_boolean_transport_sql("v", _PG, _PG_BOOL)
+        rows = postgres.execute(
+            f"select {canonical}, {transport} "
+            "from (values (1, true), (2, false), (3, null::boolean)) as t(n, v) order by n"
+        )
+        assert rows == [(b"1", True), (b"0", False), (None, None)]
+        for (actual, raw), original in zip(rows, (True, False, None), strict=True):
+            assert decode_text_boolean_transport(raw, _PG, _PG_BOOL) is original
+            assert actual == canonical_boolean(original)
+    finally:
+        postgres.execute("rollback")
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("binary", [False, True])
+@pytest.mark.parametrize("output", ["hex", "escape"])
+def test_postgres_bytea_text_transport_with_real_cursor(
+    postgres: PsycopgBackend, binary: bool, output: str
+) -> None:
+    width = 4096
+    spec = _pg_text("bpchar", width)
+    original = " é😀\tA "
+    stored = original.ljust(width, " ")
+    source = _source(original, _PG)
+    canonical = text_boolean_sql("v", _PG, spec, _TEXT, _MODES[-1])
+    transport = text_boolean_transport_sql("v", _PG, spec)
+    postgres.execute("begin")
+    try:
+        postgres.execute(f"set local bytea_output = '{output}'")
+        rows = postgres.execute(
+            f"select {canonical}, {transport} from "
+            f"(values (1, ({source})::char({width})), (2, null::char({width}))) as t(n, v) "
+            "order by n",
+            binary=binary,
+        )
+        assert rows == [("é😀\ta".encode(), stored.encode()), (None, None)]
+        for (actual, raw), expected in zip(rows, (stored, None), strict=True):
+            value = decode_text_boolean_transport(raw, _PG, spec)
+            assert value == expected
+            assert actual == canonical_text(expected, fixed_width=True, trim=True, ascii_lower=True)
+    finally:
+        postgres.execute("rollback")
 
 
 @pytest.mark.postgres
@@ -348,7 +411,10 @@ def test_cross_db_text_key_plan(
         for session, spec in ((source, src), (target, tgt))
     ]
     if any(evidence.l1.issue is PhaseIssue.BUILD for evidence in source_evidence + target_evidence):
-        pytest.skip("Positive text key plan requires a reviewed backend build")
+        reason = "Positive text key plan requires a reviewed backend build"
+        if os.environ.get("WHYDIFF_REQUIRE_BACKENDS") == "1":
+            pytest.fail(reason, pytrace=False)
+        pytest.skip(reason)
     for evidence in source_evidence + target_evidence:
         assert evidence.l1.status is evidence.l2.status is PhaseStatus.VERIFIED
         assert evidence.confirmations
@@ -428,9 +494,12 @@ def test_capability_uses_observed_catalog_and_session(backend: Any) -> None:
             (text, _TEXT, _MODES[-1], Capability.ASCII_LOWER),
         ):
             evidence = text_boolean_evidence(session, spec, form, rules)
-            reviewed = engine is _DUCK or session.build.startswith(
+            reviewed = engine is _DUCK or session.build in {
                 "PostgreSQL 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1) on x86_64-pc-linux-gnu, "
-            )
+                "compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+                "PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, "
+                "compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+            }
             assert (evidence.l1.status is PhaseStatus.VERIFIED) == reviewed
             assert (evidence.l2.status is PhaseStatus.VERIFIED) == reviewed
             assert (operation in {item.capability for item in evidence.confirmations}) == reviewed

@@ -40,8 +40,8 @@ class PsycopgBackend:
         self.dialect = PostgresDialect()
         self._conn = psycopg.connect(uri, autocommit=True)
 
-    def execute(self, sql: str) -> Sequence[Sequence[Any]]:
-        with self._conn.cursor() as cur:
+    def execute(self, sql: str, *, binary: bool = False) -> Sequence[Sequence[Any]]:
+        with self._conn.cursor(binary=binary) as cur:
             cur.execute(sql.encode(self._conn.info.encoding))
             return cur.fetchall() if cur.description else []
 

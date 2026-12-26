@@ -18,13 +18,20 @@ from whydiff.engine.planner import (
 from whydiff.model import TextParams, TypeFamily, TypeSpec
 from whydiff.normalize.rules import PlanNormalizationRules
 
-_PG_BUILD = (
+_PG_UBUNTU_BUILD = (
     "PostgreSQL 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1) on x86_64-pc-linux-gnu, "
     "compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit"
 )
+_PG_DEBIAN_BUILD = (
+    "PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, "
+    "compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit"
+)
 _MAX_PG_CHARACTERS = 10_485_760
 _PG_MAX_ALLOC_SIZE = (1 << 30) - 1
-_BUILDS = {"postgres": ("160016", _PG_BUILD), "duckdb": ("v2.0.1", "8d78114e90")}
+_BUILDS = {
+    "postgres": frozenset({("160016", _PG_UBUNTU_BUILD), ("160016", _PG_DEBIAN_BUILD)}),
+    "duckdb": frozenset({("v2.0.1", "8d78114e90")}),
+}
 _TRANSPORT_BUILDS = {"postgres": "psycopg 3.3.9/binary/180006", "duckdb": "duckdb 2.0.1"}
 
 
@@ -205,7 +212,10 @@ def text_boolean_evidence(
     if not _supported_request(spec, form, rules):
         issue = PhaseEvidence(PhaseStatus.UNSUPPORTED, PhaseIssue.FORM_OR_RULES)
         return TextBooleanEvidence(issue, issue)
-    if not session.reviewed_build or (session.version, session.build) != _BUILDS[session.engine]:
+    if (
+        not session.reviewed_build
+        or (session.version, session.build) not in _BUILDS[session.engine]
+    ):
         issue = _not_verified(PhaseIssue.BUILD)
         return TextBooleanEvidence(issue, issue)
 
@@ -256,7 +266,8 @@ def text_boolean_sql(
 
     postgres = engine is TextBooleanEngine.POSTGRES
     if form is CanonicalForm.BOOLEAN:
-        value = f"(case ({expr}) when true then '1' when false then '0' end)"
+        # A simple CASE would resolve a potentially shadowed equality operator.
+        value = f"(case when ({expr}) then '1' when not ({expr}) then '0' end)"
     else:
         # The PostgreSQL bpchar-to-text cast removes native trailing padding.
         value = f"({expr})::pg_catalog.text" if postgres else f"({expr})"
