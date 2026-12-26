@@ -20,6 +20,7 @@ from whydiff.dialects.text_boolean import (
 from whydiff.engine.planner import (
     CanonicalForm,
     Capability,
+    CapabilityConfirmation,
     ComparisonMode,
     NativeRule,
     PlanError,
@@ -47,6 +48,13 @@ _PG_SESSION = TextBooleanSession(
     reviewed_sql_primitives=True,
     reviewed_transport=True,
 )
+_PG_DEBIAN_SESSION = replace(
+    _PG_SESSION,
+    build=(
+        "PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, "
+        "compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit"
+    ),
+)
 _DUCK_SESSION = TextBooleanSession(
     _DUCK,
     "v2.0.1",
@@ -57,6 +65,14 @@ _DUCK_SESSION = TextBooleanSession(
     reviewed_transport=True,
 )
 _VARCHAR = parse_type("VARCHAR")
+_PG_BOOLEAN = TypeSpec(
+    TypeFamily.BOOLEAN, NativeType("postgres", "boolean", ("pg_catalog", "bool"), -1)
+)
+_PG_VARCHAR = TypeSpec(
+    TypeFamily.TEXT,
+    NativeType("postgres", "character varying(4)", ("pg_catalog", "varchar"), 8),
+    TextParams(4),
+)
 _BPCHAR = TypeSpec(
     TypeFamily.TEXT,
     NativeType("postgres", "character(4)", ("pg_catalog", "bpchar"), 8),
@@ -75,21 +91,94 @@ def test_internal_ascii_option_is_strict_and_exclusive() -> None:
         PlanNormalizationRules.model_validate({"ascii_case_insensitive": "true"})
 
 
-def test_l1_and_l2_evidence_are_independent() -> None:
-    for session, l1, l2 in (
-        (replace(_PG_SESSION, reviewed_sql_primitives=False), PhaseIssue.SQL_PRIMITIVES, None),
-        (replace(_PG_SESSION, reviewed_transport=False), None, PhaseIssue.TRANSPORT),
-        (replace(_PG_SESSION, transport_build="unknown"), None, PhaseIssue.TRANSPORT),
-        (replace(_PG_SESSION, client_encoding="LATIN1"), None, PhaseIssue.CLIENT_ENCODING),
+@pytest.mark.parametrize("session", [_PG_SESSION, _PG_DEBIAN_SESSION], ids=["ubuntu", "debian"])
+@pytest.mark.parametrize(
+    ("spec", "form", "rules", "operations"),
+    [
+        (_PG_BOOLEAN, CanonicalForm.BOOLEAN, _STRICT, {Capability.BOOLEAN}),
         (
-            replace(_PG_SESSION, server_encoding="SQL_ASCII"),
+            _PG_VARCHAR,
+            _TEXT,
+            _ASCII,
+            {Capability.UTF8_TEXT, Capability.ASCII_TRIM, Capability.ASCII_LOWER},
+        ),
+        (
+            _BPCHAR,
+            _TEXT,
+            _ASCII,
+            {
+                Capability.UTF8_TEXT,
+                Capability.FIXED_WIDTH_PADDING,
+                Capability.ASCII_TRIM,
+                Capability.ASCII_LOWER,
+            },
+        ),
+    ],
+    ids=["boolean", "varchar", "bpchar"],
+)
+def test_postgres_reviewed_builds_confirm_exact_requests(
+    session: TextBooleanSession,
+    spec: TypeSpec,
+    form: CanonicalForm,
+    rules: PlanNormalizationRules,
+    operations: set[Capability],
+) -> None:
+    result = text_boolean_evidence(session, spec, form, rules)
+    assert result.l1.status is result.l2.status is PhaseStatus.VERIFIED
+    assert result.l1.issue is result.l2.issue is None
+    assert result.confirmations == frozenset(
+        CapabilityConfirmation(operation, spec, form, rules) for operation in operations
+    )
+
+
+@pytest.mark.parametrize("session", [_PG_SESSION, _PG_DEBIAN_SESSION], ids=["ubuntu", "debian"])
+@pytest.mark.parametrize(
+    ("spec", "form", "rules"),
+    [(_PG_BOOLEAN, CanonicalForm.BOOLEAN, _STRICT), (_PG_VARCHAR, _TEXT, _ASCII)],
+    ids=["boolean", "text"],
+)
+def test_postgres_gate_requires_exact_build_version_and_attestations(
+    session: TextBooleanSession, spec: TypeSpec, form: CanonicalForm, rules: PlanNormalizationRules
+) -> None:
+    unattested = TextBooleanSession(
+        session.engine,
+        session.version,
+        session.build,
+        server_encoding=session.server_encoding,
+        client_encoding=session.client_encoding,
+        transport_build=session.transport_build,
+    )
+    for candidate, l1_issue, l2_issue in (
+        (replace(session, build=f"{session.build} (custom)"), PhaseIssue.BUILD, PhaseIssue.BUILD),
+        (replace(session, version="160017"), PhaseIssue.BUILD, PhaseIssue.BUILD),
+        (unattested, PhaseIssue.BUILD, PhaseIssue.BUILD),
+        (replace(session, reviewed_build=False), PhaseIssue.BUILD, PhaseIssue.BUILD),
+        (replace(session, reviewed_sql_primitives=False), PhaseIssue.SQL_PRIMITIVES, None),
+        (replace(session, reviewed_transport=False), None, PhaseIssue.TRANSPORT),
+    ):
+        result = text_boolean_evidence(candidate, spec, form, rules)
+        assert result.l1.issue is l1_issue and result.l2.issue is l2_issue
+        assert result.l1.status is (
+            PhaseStatus.VERIFIED if l1_issue is None else PhaseStatus.NOT_VERIFIED
+        )
+        assert result.l2.status is (
+            PhaseStatus.VERIFIED if l2_issue is None else PhaseStatus.NOT_VERIFIED
+        )
+        assert not result.confirmations
+
+
+@pytest.mark.parametrize("session", [_PG_SESSION, _PG_DEBIAN_SESSION], ids=["ubuntu", "debian"])
+def test_l1_and_l2_evidence_are_independent(session: TextBooleanSession) -> None:
+    for candidate, l1, l2 in (
+        (replace(session, transport_build="unknown"), None, PhaseIssue.TRANSPORT),
+        (replace(session, client_encoding="LATIN1"), None, PhaseIssue.CLIENT_ENCODING),
+        (
+            replace(session, server_encoding="SQL_ASCII"),
             PhaseIssue.SERVER_ENCODING,
             PhaseIssue.SERVER_ENCODING,
         ),
-        (replace(_PG_SESSION, build="unknown"), PhaseIssue.BUILD, PhaseIssue.BUILD),
-        (replace(_PG_SESSION, reviewed_build=False), PhaseIssue.BUILD, PhaseIssue.BUILD),
     ):
-        result = text_boolean_evidence(session, _BPCHAR, _TEXT, _ASCII)
+        result = text_boolean_evidence(candidate, _BPCHAR, _TEXT, _ASCII)
         assert result.l1.issue is l1 and result.l2.issue is l2
         assert (result.l1.status is PhaseStatus.VERIFIED) == (l1 is None)
         assert (result.l2.status is PhaseStatus.VERIFIED) == (l2 is None)
