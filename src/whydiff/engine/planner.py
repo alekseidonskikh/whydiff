@@ -73,6 +73,7 @@ class Capability(StrEnum):
     FLOAT_ROUNDING = "float_rounding"
     TIMESTAMP_TRUNCATION = "timestamp_truncation"
     ASCII_TRIM = "ascii_trim"
+    ASCII_LOWER = "ascii_lower"
     UNICODE_LOWER = "unicode_lower"
 
 
@@ -101,6 +102,7 @@ class PlanReason(StrEnum):
     UNSUPPORTED_TYPE = "unsupported_type"
     INCOMPLETE_TYPE_METADATA = "incomplete_type_metadata"
     CAPABILITY_UNAVAILABLE = "capability_unavailable"
+    PROJECTION_TOO_WIDE = "projection_too_wide"
     UNSUPPORTED_KEY = "unsupported_key"
     NORMALIZATION_UNAVAILABLE = "normalization_unavailable"
     NO_KEY = "no_key"
@@ -352,9 +354,13 @@ def _applicable_rules(
             required.add(Capability.ASCII_TRIM)
         if rules.case_insensitive:
             required.add(Capability.UNICODE_LOWER)
+        if rules.ascii_case_insensitive:
+            required.add(Capability.ASCII_LOWER)
         return (
             PlanNormalizationRules(
-                trim_strings=rules.trim_strings, case_insensitive=rules.case_insensitive
+                trim_strings=rules.trim_strings,
+                case_insensitive=rules.case_insensitive,
+                ascii_case_insensitive=rules.ascii_case_insensitive,
             ),
             frozenset(required),
         )

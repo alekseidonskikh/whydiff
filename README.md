@@ -525,8 +525,9 @@ select it. Run the tests as an unprivileged user.
 Missing backends or TLS test tools cause local integration tests to skip,
 with reasons shown. CI uses Python 3.11 and 3.14, PostgreSQL 16 and DuckDB,
 and sets `WHYDIFF_REQUIRE_BACKENDS=1` to make missing drivers, the ordinary
-PostgreSQL URI or TLS tools fail the run. Use the same setting for a full
-local acceptance run.
+PostgreSQL URI or TLS tools fail the run. The same setting requires a reviewed
+database build for the positive TEXT key planner tests. Use the reviewed
+PostgreSQL image from the CI workflow for a full local acceptance run.
 `make reset` wipes the database volume and re-runs the init scripts.
 
 ## License
