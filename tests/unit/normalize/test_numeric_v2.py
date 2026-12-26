@@ -125,7 +125,14 @@ def test_shortest_confirmation_is_independent_of_strict_float(engine: NumericEng
     else:
         spec = parse_type("FLOAT")
         narrow = NumericSession(
-            engine, "v2.0.1", "8d78114e90", reviewed_transport=True, reviewed_build=True
+            engine,
+            "v2.0.1",
+            "8d78114e90",
+            reviewed_transport=True,
+            reviewed_build=True,
+            reviewed_duckdb_catalog=True,
+            duckdb_default_collation="",
+            duckdb_old_implicit_casting=False,
         )
         full = replace(narrow, reviewed_duckdb_int128=True)
         issue = NumericEvidenceIssue.DUCKDB_FORMATTER
@@ -196,6 +203,9 @@ def test_duckdb_native_type_scope(
         "8d78114e90",
         reviewed_transport=True,
         reviewed_build=True,
+        reviewed_duckdb_catalog=True,
+        duckdb_default_collation="",
+        duckdb_old_implicit_casting=False,
     )
     spec = parse_type(descriptor)
     evidence = numeric_evidence(
@@ -205,3 +215,33 @@ def test_duckdb_native_type_scope(
     assert bool(evidence.confirmations) is (support is NumericSupport.VERIFIED)
     if support is NumericSupport.UNSUPPORTED:
         assert evidence.issue is NumericEvidenceIssue.NATIVE_TYPE
+
+
+def test_duckdb_confirmation_requires_catalog_and_observed_settings() -> None:
+    session = NumericSession(
+        NumericEngine.DUCKDB,
+        "v2.0.1",
+        "8d78114e90",
+        reviewed_transport=True,
+        reviewed_build=True,
+        reviewed_duckdb_catalog=True,
+        duckdb_default_collation="",
+        duckdb_old_implicit_casting=False,
+    )
+    for candidate, issue in (
+        (replace(session, reviewed_duckdb_catalog=False), NumericEvidenceIssue.DUCKDB_CATALOG),
+        (replace(session, duckdb_default_collation=None), NumericEvidenceIssue.DUCKDB_SETTINGS),
+        (replace(session, duckdb_default_collation="nocase"), NumericEvidenceIssue.DUCKDB_SETTINGS),
+        (replace(session, duckdb_old_implicit_casting=None), NumericEvidenceIssue.DUCKDB_SETTINGS),
+        (replace(session, duckdb_old_implicit_casting=True), NumericEvidenceIssue.DUCKDB_SETTINGS),
+    ):
+        for descriptor, form, rules in (
+            ("BIGINT", CanonicalForm.EXACT_DECIMAL, PlanNormalizationRules()),
+            ("DECIMAL(18,3)", CanonicalForm.EXACT_DECIMAL, PlanNormalizationRules(decimal_scale=2)),
+            ("FLOAT", CanonicalForm.FLOAT64_BITS, PlanNormalizationRules()),
+            ("DOUBLE", CanonicalForm.FLOAT64_ROUNDED, PlanNormalizationRules(float_digits=6)),
+        ):
+            actual = numeric_evidence(candidate, parse_type(descriptor), form, rules)
+            assert actual.support is NumericSupport.NOT_VERIFIED
+            assert actual.issue is issue
+            assert not actual.confirmations

@@ -48,12 +48,17 @@ def engine_for(backend: Any) -> NumericEngine:
 
 def observed_session(backend: Any) -> NumericSession:
     engine = engine_for(backend)
-    first, second, third = backend.execute(numeric_session_sql(engine))[0]
+    first, second, *settings = backend.execute(numeric_session_sql(engine))[0]
+    if engine is NumericEngine.POSTGRES:
+        return NumericSession(engine, str(first), str(second), int(settings[0]))
+    collation, old_implicit_casting = settings
+    assert isinstance(collation, str) and isinstance(old_implicit_casting, bool)
     return NumericSession(
         engine,
         str(first),
         str(second),
-        int(third) if engine is NumericEngine.POSTGRES else None,
+        duckdb_default_collation=collation,
+        duckdb_old_implicit_casting=old_implicit_casting,
     )
 
 
@@ -62,6 +67,94 @@ def encoded_token_sql(backend: Any, expr: str) -> str:
     separator = dialect.literal(LENGTH_SEPARATOR)
     null = dialect.literal(NULL_TOKEN)
     return f"coalesce({dialect.byte_length_text_sql(expr)} || {separator} || {expr}, {null})"
+
+
+def _assert_numeric_resolution(backend: Any, engine: NumericEngine, table: str) -> None:
+    columns = (
+        ("s", TypeFamily.INTEGER, -32768),
+        ("i", TypeFamily.INTEGER, 2147483647),
+        ("b", TypeFamily.INTEGER, 9007199254740993),
+        ("n", TypeFamily.DECIMAL, Decimal("-9.9950")),
+        ("r", TypeFamily.FLOAT, float32(0x402B3333)),
+        ("d", TypeFamily.FLOAT, float64(0x4392790B28C3EBB6)),
+    )
+    for column, family, original in columns:
+        settings = (
+            (
+                (CanonicalForm.FLOAT64_BITS, PlanNormalizationRules()),
+                (CanonicalForm.FLOAT64_ROUNDED, PlanNormalizationRules(float_digits=3)),
+                (CanonicalForm.FLOAT64_ROUNDED, PlanNormalizationRules(float_digits=17)),
+            )
+            if family is TypeFamily.FLOAT
+            else (
+                (CanonicalForm.EXACT_DECIMAL, PlanNormalizationRules()),
+                (CanonicalForm.EXACT_DECIMAL, PlanNormalizationRules(decimal_scale=2)),
+            )
+        )
+        transport = numeric_transport_sql(column, engine, family)
+        statements = [numeric_sql(column, engine, form, rules) for form, rules in settings]
+        first, second = backend.execute(
+            f"select {transport}, {', '.join(statements)} from {table} order by row_id"
+        )
+        raw, *canonical = first
+        native = decode_numeric_transport(raw, engine, family)
+        if isinstance(original, float):
+            assert isinstance(native, float) and bits64(native) == bits64(original)
+        else:
+            assert type(native) is type(original) and native == original
+        assert canonical == [canonical_numeric(original, form, rules) for form, rules in settings]
+        assert second == (None,) * (len(statements) + 1)
+
+
+def test_numeric_resolution_with_same_named_catalog_objects(backend: Any) -> None:
+    engine = engine_for(backend)
+    table = unique_name("d3a1_numbers")
+    schema = unique_name("d3a1_names")
+    backend.execute("begin")
+    try:
+        backend.execute(
+            f"create temporary table {table}(row_id integer, s smallint, i integer, "
+            "b bigint, n decimal(12, 4), r real, d double precision)"
+        )
+        backend.execute(
+            f"insert into {table} values "
+            "(1, -32768, 2147483647, 9007199254740993, -9.9950, 2.675, 3.327768586445736e17), "
+            "(2, null, null, null, null, null, null)"
+        )
+        _assert_numeric_resolution(backend, engine, table)
+        backend.execute(f"create schema {schema}")
+        if engine is NumericEngine.POSTGRES:
+            backend.execute(f"create type {schema}.float8 as enum ('fixture')")
+            backend.execute(
+                f"create function {schema}.ascii(text) returns integer "
+                "language sql immutable strict as 'select 1'"
+            )
+            backend.execute(
+                f"create function {schema}.float8send(double precision) returns bytea "
+                "language sql immutable strict as 'select pg_catalog.decode('''', ''hex'')'"
+            )
+            backend.execute(
+                f"create function {schema}.other_subtract(integer, integer) returns integer "
+                "language sql immutable strict as 'select 1'"
+            )
+            backend.execute(
+                f"create operator {schema}.- (leftarg = integer, rightarg = integer, "
+                f"function = {schema}.other_subtract)"
+            )
+            backend.execute(f"set local search_path to {schema}, pg_catalog, pg_temp")
+            assert backend.execute("select ascii('A'), 8 - 2") == [(1, 1)]
+        else:
+            backend.execute(f"create type {schema}.\"double\" as enum ('fixture')")
+            backend.execute(f"create macro {schema}.printf(a, b) as 'fixture'")
+            backend.execute(f'create macro {schema}."-"(a, b) as 1')
+            backend.execute(f"create macro {schema}.\"||\"(a, b) as 'fixture'")
+            backend.execute(f"set search_path = '{schema},main'")
+            assert backend.execute("select printf('%d', 2), 8 - 2, 'x' || 'y'") == [
+                ("fixture", 1, "fixture")
+            ]
+        _assert_numeric_resolution(backend, engine, table)
+    finally:
+        backend.execute("rollback")
 
 
 def test_numeric_parity_and_checksum(backend: Any) -> None:
@@ -382,7 +475,12 @@ def test_duckdb_decimal_array_catalog_rejects_scalar_confirmations(duckdb_backen
     columns = dialect.catalog_columns_from_rows(
         duckdb_backend.execute(dialect.catalog_columns_query(TableRef("main", table)))
     )
-    gate = replace(observed_session(duckdb_backend), reviewed_build=True, reviewed_transport=True)
+    gate = replace(
+        observed_session(duckdb_backend),
+        reviewed_build=True,
+        reviewed_transport=True,
+        reviewed_duckdb_catalog=True,
+    )
     assert [col.name for col in columns] == ["scalar", "variable", "fixed", "nested"]
     for col in columns:
         assert col.type_spec is not None
