@@ -1,4 +1,4 @@
-"""Isolated D3a SQL for native numeric values and session evidence."""
+"""Isolated SQL for native numeric values and session evidence."""
 
 from __future__ import annotations
 
@@ -41,6 +41,8 @@ class NumericEvidenceIssue(StrEnum):
     TRANSPORT = "transport"
     POSTGRES_CATALOG = "postgres_catalog"
     POSTGRES_FLOAT_OUTPUT = "postgres_float_output"
+    DUCKDB_CATALOG = "duckdb_catalog"
+    DUCKDB_SETTINGS = "duckdb_settings"
     DUCKDB_FORMATTER = "duckdb_formatter"
 
 
@@ -59,8 +61,8 @@ class NumericSession:
     The caller attests the reviewed native build and, for DuckDB, its int128
     formatter path separately. Transport evidence refers to the driver,
     adapters and projections tested together on this connection.
-    For PostgreSQL the caller also attests that SQL resolves to the built-in
-    types, casts, operators and functions and that the execution role can use them.
+    Catalog evidence attests the built-in objects and casts that are available
+    to the execution role on this connection.
     """
 
     engine: NumericEngine
@@ -71,6 +73,9 @@ class NumericSession:
     reviewed_build: bool = False
     reviewed_duckdb_int128: bool = False
     reviewed_postgres_catalog: bool = False
+    reviewed_duckdb_catalog: bool = False
+    duckdb_default_collation: str | None = None
+    duckdb_old_implicit_casting: bool | None = None
 
 
 def numeric_session_sql(engine: NumericEngine) -> str:
@@ -79,7 +84,10 @@ def numeric_session_sql(engine: NumericEngine) -> str:
             "select pg_catalog.current_setting('server_version_num'), pg_catalog.version(), "
             "pg_catalog.current_setting('extra_float_digits')"
         )
-    return "pragma version"
+    return (
+        "select library_version, source_id, system.main.current_setting('default_collation'), "
+        "system.main.current_setting('old_implicit_casting') from system.main.pragma_version()"
+    )
 
 
 def numeric_transport_sql(expr: str, engine: NumericEngine, family: TypeFamily) -> str:
@@ -88,8 +96,9 @@ def numeric_transport_sql(expr: str, engine: NumericEngine, family: TypeFamily) 
         return expr
     if family is not TypeFamily.FLOAT:
         raise ValueError("Unsupported numeric transport family")
-    widened = f"({expr})::double precision"
-    return f"float8send({widened})" if engine is NumericEngine.POSTGRES else widened
+    sql = _NumericSql(engine)
+    widened = sql.cast(expr, "float8", "double")
+    return sql.call("float8send", widened) if sql.postgres else widened
 
 
 def decode_numeric_transport(
@@ -208,8 +217,21 @@ def numeric_evidence(
         return NumericEvidence(NumericSupport.NOT_VERIFIED, NumericEvidenceIssue.BUILD)
     if not session.reviewed_transport:
         return NumericEvidence(NumericSupport.NOT_VERIFIED, NumericEvidenceIssue.TRANSPORT)
-    if session.engine is NumericEngine.POSTGRES and not session.reviewed_postgres_catalog:
-        return NumericEvidence(NumericSupport.NOT_VERIFIED, NumericEvidenceIssue.POSTGRES_CATALOG)
+    if session.engine is NumericEngine.POSTGRES:
+        if not session.reviewed_postgres_catalog:
+            return NumericEvidence(
+                NumericSupport.NOT_VERIFIED, NumericEvidenceIssue.POSTGRES_CATALOG
+            )
+    else:
+        if not session.reviewed_duckdb_catalog:
+            return NumericEvidence(NumericSupport.NOT_VERIFIED, NumericEvidenceIssue.DUCKDB_CATALOG)
+        if (
+            session.duckdb_default_collation != ""
+            or session.duckdb_old_implicit_casting is not False
+        ):
+            return NumericEvidence(
+                NumericSupport.NOT_VERIFIED, NumericEvidenceIssue.DUCKDB_SETTINGS
+            )
     normalized_float = form is CanonicalForm.FLOAT64_ROUNDED
     if (
         normalized_float
@@ -247,49 +269,113 @@ def numeric_evidence(
     )
 
 
-def _decimal_sql(expr: str, scale: int | None, engine: NumericEngine) -> str:
-    native = f"(values (({expr})::text)) as native(t)"
-    if engine is NumericEngine.DUCKDB:
+@dataclass(frozen=True, slots=True)
+class _NumericSql:
+    """Render fixed primitives with explicitly scoped names and operand grouping."""
+
+    engine: NumericEngine
+
+    @property
+    def postgres(self) -> bool:
+        return self.engine is NumericEngine.POSTGRES
+
+    @property
+    def schema(self) -> str:
+        return "pg_catalog" if self.postgres else "system.main"
+
+    def call(self, name: str, *args: str) -> str:
+        return f"{self.schema}.{name}({', '.join(args)})"
+
+    def cast(self, value: str, pg_type: str, duck_type: str | None = None) -> str:
+        name = pg_type if self.postgres or duck_type is None else duck_type
+        return f"(({value})::{self.schema}.{name})"
+
+    def text(self, value: str) -> str:
+        cast = self.cast(value, "text", "varchar")
+        return f'({cast} collate pg_catalog."C")' if self.postgres else cast
+
+    def op(self, left: str, operator: str, right: str) -> str:
+        if self.postgres:
+            # OPERATOR(...) has generic precedence, even for arithmetic.
+            return f"(({left}) operator(pg_catalog.{operator}) ({right}))"
+        name = "!=" if operator == "<>" else operator
+        return self.call(f'"{name}"', f"({left})", f"({right})")
+
+    def concat(self, first: str, *rest: str) -> str:
+        for value in rest:
+            first = self.op(first, "||", value)
+        return first
+
+    def least(self, *args: str) -> str:
+        # PostgreSQL parses LEAST directly. DuckDB binds it as a scalar function.
+        return f"least({', '.join(args)})" if self.postgres else self.call("least", *args)
+
+
+_EMPTY = "''"
+
+
+def _decimal_sql(expr: str, scale: int | None, sql: _NumericSql) -> str:
+    call, op = sql.call, sql.op
+    native_text = sql.text(expr)
+    native = f"(values ({native_text})) as native(t)"
+    if not sql.postgres:
         # DuckDB can omit the whole-part zero for DECIMAL(p,p).
+        head = call("ascii", call("left", "raw", "1"))
+        tail = call("substr", "raw", "2")
+        next_byte = call("ascii", call("left", tail, "1"))
         native = f"""(
-          select case when ascii(left(raw, 1)) = 46 then '0' || raw
-                      when ascii(left(raw, 1)) = 45 and ascii(substr(raw, 2, 1)) = 46
-                        then '-0' || substr(raw, 2)
+          select case when {op(head, "=", "46")} then {sql.concat("'0'", "raw")}
+                      when {op(head, "=", "45")} and {op(next_byte, "=", "46")}
+                        then {sql.concat("'-0'", tail)}
                       else raw end as t
-          from (values (({expr})::text)) as native_text(raw)
+          from (values ({native_text})) as native_text(raw)
         ) as native"""
     if scale is None:
-        return f"""(select case when position('.' in t) > 0 then rtrim(rtrim(t, '0'), '.')
-                    else t end from {native})"""
+        fraction = op(call("strpos", "t", "'.'"), ">", "0")
+        trimmed = call("rtrim", call("rtrim", "t", "'0'"), "'.'")
+        return f"(select case when {fraction} then {trimmed} else t end from {native})"
+
     # Rounding in the native numeric type can overflow even when the token is
     # representable. Work on its exact decimal digits instead.
+    special = " or ".join(op("t", "=", f"'{token}'") for token in ("NaN", "Infinity", "-Infinity"))
+    negative = op(call("left", "t", "1"), "=", "'-'")
+    sign = f"(case when {negative} then '-' else '' end)"
+    trimmed = call("rtrim", "frac", "'0'")
+    whole_length = op(call("length", "rounded"), "-", str(scale))
+    fractional = call("substr", "original_frac", str(scale + 1), "1")
+    increment = op(call("ascii", fractional), ">=", "53")
+    stem_length = op(call("length", "stem"), "-", "1")
+    stem_digit = sql.text(op(call("ascii", call("right", "stem", "1")), "-", "47"))
+    carried = f"""(case when {op("stem", "=", _EMPTY)} then '1' else
+                   {sql.concat(call("left", "stem", stem_length), stem_digit)} end)"""
+    zeros = sql.cast(op(call("length", "units"), "-", call("length", "stem")), "int4", "integer")
+    strip_sign = call("ltrim", "t", "'-'")
     return f"""(
-      select case when t is null or t in ('NaN', 'Infinity', '-Infinity') then t
-        when magnitude = '0' then '0'
-        else (case when left(t, 1) = '-' then '-' else '' end) || magnitude end
+      select case when t is null or {special} then t
+        when {op("magnitude", "=", "'0'")} then '0'
+        else {sql.concat(sign, "magnitude")} end
       from (
         select *,
-          case when rtrim(frac, '0') = '' then whole
-               else whole || '.' || rtrim(frac, '0') end as magnitude
+          case when {op(trimmed, "=", _EMPTY)} then whole
+               else {sql.concat("whole", "'.'", trimmed)} end as magnitude
         from (
           select *,
             case when rounded is null then original_whole
-                 else left(rounded, length(rounded) - {scale}) end as whole,
+                 else {call("left", "rounded", whole_length)} end as whole,
             case when rounded is null then original_frac
-                 else right(rounded, {scale}) end as frac
+                 else {call("right", "rounded", str(scale))} end as frac
           from (
-            select *, case when length(original_frac) > {scale} then
-              case when ascii(nullif(substr(original_frac, {scale + 1}, 1), '')) >= 53 then
-                (case when stem = '' then '1' else
-                   left(stem, length(stem) - 1) || (ascii(right(stem, 1)) - 47)::text end)
-                || repeat('0', (length(units) - length(stem))::int)
+            select *, case when {op(call("length", "original_frac"), ">", str(scale))} then
+              case when {increment} then
+                {sql.concat(carried, call("repeat", "'0'", zeros))}
                 else units end
               end as rounded
             from (
-              select *, rtrim(units, '9') as stem from (
-                select *, original_whole || left(original_frac, {scale}) as units from (
-                  select t, split_part(ltrim(t, '-'), '.', 1) as original_whole,
-                    split_part(t, '.', 2) as original_frac
+              select *, {call("rtrim", "units", "'9'")} as stem from (
+                select *, {sql.concat("original_whole", call("left", "original_frac", str(scale)))}
+                    as units from (
+                  select t, {call("split_part", strip_sign, "'.'", "1")} as original_whole,
+                    {call("split_part", "t", "'.'", "2")} as original_frac
                   from {native}
                 ) decimal_parts
               ) kept
@@ -300,57 +386,82 @@ def _decimal_sql(expr: str, scale: int | None, engine: NumericEngine) -> str:
     )"""
 
 
-def _bits_sql(value: str, engine: NumericEngine) -> str:
-    if engine is NumericEngine.POSTGRES:
-        return f"encode(float8send({value}), 'hex')"
-    return f"printf('%016x', ({value}::bit)::ubigint)"
+def _bits_sql(value: str, sql: _NumericSql) -> str:
+    if sql.postgres:
+        return sql.call("encode", sql.call("float8send", value), "'hex'")
+    return sql.call("printf", "'%016x'", sql.cast(sql.cast(value, "bit"), "ubigint"))
 
 
 def float_shortest_sql(value: str, engine: NumericEngine) -> str:
     """Render shortest-roundtrip text for an already widened DOUBLE expression."""
-    native = f"({value})::text"
-    postgres = engine is NumericEngine.POSTGRES
-    bits = (
-        f"(('x'||{_bits_sql(f'abs({value})', engine)})::bit(64)::bigint)"
-        if postgres
-        else f"try_cast(abs({value})::bit::ubigint as bigint)"
-    )
-    division = "/" if postgres else "//"
+    sql = _NumericSql(engine)
+    call, op = sql.call, sql.op
+    native = sql.text(value)
+    magnitude = call("abs", value)
+    if sql.postgres:
+        hex_bits = sql.concat("'x'", _bits_sql(magnitude, sql))
+        bits = sql.cast(sql.cast(hex_bits, "bit(64)"), "int8")
+    else:
+        raw_bits = sql.cast(sql.cast(magnitude, "bit"), "ubigint")
+        bits = f"try_cast({raw_bits} as system.main.bigint)"
+
+    division = "/" if sql.postgres else "//"
     powers = ", ".join(str(5**i) for i in range(_MAX_FIVES + 1))
+    index = op("q", "+", "1")
     divisor = (
-        f"(array[{powers}]::bigint[])[q + 1]"
-        if postgres
-        else f"list_extract([{powers}]::bigint[], q + 1)"
+        f"{sql.cast(f'array[{powers}]', 'int8[]')}[{index}]"
+        if sql.postgres
+        else call("list_extract", sql.cast(f"[{powers}]", "int8[]", "bigint[]"), index)
     )
     valuation = " ".join(
-        f"when mod(odd, {5**i}::bigint) <> 0 then {i - 1}" for i in range(2, _MAX_FIVES + 1)
+        f"when {op(call('mod', 'odd', sql.cast(str(5**i), 'int8', 'bigint')), '<>', '0')}"
+        f" then {i - 1}"
+        for i in range(2, _MAX_FIVES + 1)
     )
-    barrier = "offset 0" if postgres else ""
+    barrier = "offset 0" if sql.postgres else ""
+    minimum = sql.cast(str(1 << 54), "float8", "double")
+    maximum = sql.cast(str(1 << 130), "float8", "double")
+    mantissa = call("split_part", native, "'e'", "1")
+    digits = call("replace", mantissa, "'.'", _EMPTY)
+    trimmed = call("rtrim", call("ltrim", digits, "'-0'"), "'0'")
+    coefficient = sql.text("coefficient")
+    negative = op(value, "<", "0")
+    sign = f"(case when {negative} then '-' else '' end)"
+    limit = sql.cast(str(_DECIMAL_LIMIT), "int8", "bigint")
+    shift = op("k", "-", "q")
+    shift_amount = sql.cast(shift, "int4", "integer")
+    twice = op("2", "*", "m")
+    above, below = op(twice, "+", "1"), op(twice, "-", "1")
+    exponent = sql.cast(op("b", ">>", "52"), "int4", "integer")
+    significand = op("b", "&", sql.cast("4503599627370495", "int8", "bigint"))
+    leading_bit = sql.cast("4503599627370496", "int8", "bigint")
     # No per-row midpoint subquery is evaluated on PostgreSQL's common path.
-    return f"""case when abs({value}) >= {(1 << 54)}::double precision
-                 and abs({value}) < {(1 << 130)}::double precision then (
-      select case when coefficient is not null and length(coefficient::text) <
-          length(rtrim(ltrim(replace(split_part({native}, 'e', 1), '.', ''), '-0'), '0'))
-        then (case when {value} < 0 then '-' else '' end) || coefficient::text || 'e' || q::text
+    return f"""case when {op(magnitude, ">=", minimum)}
+                 and {op(magnitude, "<", maximum)} then (
+      select case when coefficient is not null and
+          {op(call("length", coefficient), "<", call("length", trimmed))}
+        then {sql.concat(sign, coefficient, "'e'", sql.text("q"))}
         else {native} end
       from (
-        select q, case when residual <= {_DECIMAL_LIMIT}::bigint {division} factor
-          then residual * factor end as coefficient
+        select q, case when {op("residual", "<=", op(limit, division, "factor"))}
+          then {op("residual", "*", "factor")} end as coefficient
         from (
-          select q, odd {division} {divisor} as residual,
-            case when q > 0 and k - q between 0 and {_MAX_FACTOR_SHIFT}
-              then 1::bigint << (k - q)::int end as factor
+          select q, {op("odd", division, divisor)} as residual,
+            case when {op("q", ">", "0")} and {op(shift, ">=", "0")}
+                and {op(shift, "<=", str(_MAX_FACTOR_SHIFT))}
+              then {op(sql.cast("1", "int8", "bigint"), "<<", shift_amount)} end as factor
           from (
             select *, case when odd is not null then
-              least(k, case {valuation} else {_MAX_FIVES} end) end as q
+              {sql.least("k", f"case {valuation} else {_MAX_FIVES} end")} end as q
             from (
-              select k, case when (b & 1) = 0 and k between 1 and {_MAX_MIDPOINT_SHIFT} then
-                case when mod(2 * m + 1, 5) = 0 then 2 * m + 1
-                     when m <> 4503599627370496 and mod(2 * m - 1, 5) = 0
-                       then 2 * m - 1 end end as odd
+              select k, case when {op(op("b", "&", "1"), "=", "0")}
+                and {op("k", ">=", "1")} and {op("k", "<=", str(_MAX_MIDPOINT_SHIFT))} then
+                case when {op(call("mod", above, "5"), "=", "0")} then {above}
+                     when {op("m", "<>", "4503599627370496")}
+                       and {op(call("mod", below, "5"), "=", "0")} then {below} end end as odd
               from (
-                select b, ((b >> 52)::int - 1076) as k,
-                  ((b & 4503599627370495::bigint) | 4503599627370496::bigint) as m
+                select b, {op(exponent, "-", "1076")} as k,
+                  {op(significand, "|", leading_bit)} as m
                 from (select {bits} as b) encoded {barrier}
               ) unpacked {barrier}
             ) midpoint {barrier}
@@ -360,26 +471,39 @@ def float_shortest_sql(value: str, engine: NumericEngine) -> str:
     ) else {native} end"""
 
 
-def _rounded_float_sql(value: str, digits: int, engine: NumericEngine) -> str:
-    corrected = float_shortest_sql(value, engine)
-    barrier = "offset 0" if engine is NumericEngine.POSTGRES else ""
+def _rounded_float_sql(value: str, digits: int, sql: _NumericSql) -> str:
+    call, op = sql.call, sql.op
+    corrected = float_shortest_sql(value, sql.engine)
+    barrier = "offset 0" if sql.postgres else ""
+    negative = op(value, "<", "0")
+    sign = f"(case when {negative} then '-' else '' end)"
+    trimmed_head = call("rtrim", "head", "'0'")
+    scale = op("scale", "+", call("length", "raw"))
+    scale = op(scale, "-", sql.least(call("length", "coeff"), str(digits)))
+    scale = op(op(scale, "+", call("length", "head")), "-", call("length", trimmed_head))
+    # A finite nonzero shortest value always has a nonzero coefficient digit.
+    head = sql.cast(call("left", "coeff", str(digits)), "int8", "bigint")
+    next_digit = call("substr", "coeff", str(digits + 1), "1")
+    # ascii('') is zero on both engines, so a missing next digit cannot carry.
+    increment = op(call("ascii", next_digit), ">=", "53")
+    places = call("length", call("split_part", "mantissa", "'.'", "2"))
+    has_exponent = op(call("strpos", "shortest", "'e'"), ">", "0")
+    exponent = sql.cast(call("split_part", "shortest", "'e'", "2"), "int4", "integer")
+    upper = sql.cast("'Infinity'", "float8", "double")
+    lower = sql.cast("'-Infinity'", "float8", "double")
     return f"""(
-      select (case when {value} < 0 then '-' else '' end) || rtrim(head, '0') || 'e'
-        || (scale + length(raw) - least(length(coeff), {digits})
-            + length(head) - length(rtrim(head, '0')))::text
+      select {sql.concat(sign, trimmed_head, "'e'", sql.text(scale))}
       from (
-        select *, (nullif(left(coeff, {digits}), '')::bigint
-          + case when ascii(nullif(substr(coeff, {digits + 1}, 1), '')) >= 53
-            then 1 else 0 end)::text as head
+        select *, {sql.text(op(head, "+", f"case when {increment} then 1 else 0 end"))} as head
         from (
-          select *, rtrim(raw, '0') as coeff from (
-            select ltrim(replace(mantissa, '.', ''), '-0') as raw,
-              exponent - length(split_part(mantissa, '.', 2)) as scale
+          select *, {call("rtrim", "raw", "'0'")} as coeff from (
+            select {call("ltrim", call("replace", "mantissa", "'.'", _EMPTY), "'-0'")} as raw,
+              {op("exponent", "-", places)} as scale
             from (
-              select split_part(shortest, 'e', 1) as mantissa,
-                coalesce(nullif(split_part(shortest, 'e', 2), '')::int, 0) as exponent
-              from (select case when {value} <> 0 and {value} > '-Infinity'::double precision
-                      and {value} < 'Infinity'::double precision then {corrected} end
+              select {call("split_part", "shortest", "'e'", "1")} as mantissa,
+                case when {has_exponent} then {exponent} else 0 end as exponent
+              from (select case when {op(value, "<>", "0")} and {op(value, ">", lower)}
+                      and {op(value, "<", upper)} then {corrected} end
                     as shortest {barrier}) rendered
             ) parsed
           ) parts
@@ -394,17 +518,20 @@ def numeric_sql(
     """Compile internal SQL after the caller has checked plan confirmations."""
     if not _form_supported(form, rules):
         raise ValueError("Unsupported numeric canonicalization request")
+    sql = _NumericSql(engine)
     if form is CanonicalForm.EXACT_DECIMAL:
-        return _decimal_sql(expr, rules.decimal_scale, engine)
-    value = f"({expr})::double precision"
+        return _decimal_sql(expr, rules.decimal_scale, sql)
+    value = sql.cast(expr, "float8", "double")
     finite = (
-        _bits_sql("x", engine)
+        _bits_sql("x", sql)
         if rules.float_digits is None
-        else _rounded_float_sql("x", rules.float_digits, engine)
+        else _rounded_float_sql("x", rules.float_digits, sql)
+    )
+    special = " ".join(
+        f"when {sql.op('x', '=', sql.cast(repr(token), 'float8', 'double'))} then '{token}'"
+        for token in ("NaN", "Infinity", "-Infinity")
     )
     return f"""(select case
-      when x is null then null when x = 0 then '0'
-      when x = 'NaN'::double precision then 'NaN'
-      when x = 'Infinity'::double precision then 'Infinity'
-      when x = '-Infinity'::double precision then '-Infinity'
+      when x is null then null when {sql.op("x", "=", "0")} then '0'
+      {special}
       else {finite} end from (values ({value})) as native_double(x))"""
