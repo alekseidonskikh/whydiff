@@ -310,6 +310,15 @@ class _NumericSql:
         # PostgreSQL parses LEAST directly. DuckDB binds it as a scalar function.
         return f"least({', '.join(args)})" if self.postgres else self.call("least", *args)
 
+    def split_part(self, value: str, separator: str, index: str) -> str:
+        if self.postgres:
+            return self.call("split_part", value, separator, index)
+        # DuckDB's default macro binds its split and subscript in the caller's catalog.
+        parts = self.call("string_split", value, separator)
+        part = self.call("list_extract", parts, index)
+        missing = " or ".join(f"({operand}) is null" for operand in (value, separator, index))
+        return f"(case when {missing} then null else coalesce({part}, '') end)"
+
 
 _EMPTY = "''"
 
@@ -374,8 +383,8 @@ def _decimal_sql(expr: str, scale: int | None, sql: _NumericSql) -> str:
               select *, {call("rtrim", "units", "'9'")} as stem from (
                 select *, {sql.concat("original_whole", call("left", "original_frac", str(scale)))}
                     as units from (
-                  select t, {call("split_part", strip_sign, "'.'", "1")} as original_whole,
-                    {call("split_part", "t", "'.'", "2")} as original_frac
+                  select t, {sql.split_part(strip_sign, "'.'", "1")} as original_whole,
+                    {sql.split_part("t", "'.'", "2")} as original_frac
                   from {native}
                 ) decimal_parts
               ) kept
@@ -406,12 +415,15 @@ def float_shortest_sql(value: str, engine: NumericEngine) -> str:
         bits = f"try_cast({raw_bits} as system.main.bigint)"
 
     division = "/" if sql.postgres else "//"
-    powers = ", ".join(str(5**i) for i in range(_MAX_FIVES + 1))
+    powers = tuple(str(5**i) for i in range(_MAX_FIVES + 1))
+    pg_array = "array[" + ", ".join(powers) + "]"
     index = op("q", "+", "1")
     divisor = (
-        f"{sql.cast(f'array[{powers}]', 'int8[]')}[{index}]"
+        f"{sql.cast(pg_array, 'int8[]')}[{index}]"
         if sql.postgres
-        else call("list_extract", sql.cast(f"[{powers}]", "int8[]", "bigint[]"), index)
+        else call(
+            "list_extract", sql.cast(call("list_value", *powers), "int8[]", "bigint[]"), index
+        )
     )
     valuation = " ".join(
         f"when {op(call('mod', 'odd', sql.cast(str(5**i), 'int8', 'bigint')), '<>', '0')}"
@@ -421,7 +433,7 @@ def float_shortest_sql(value: str, engine: NumericEngine) -> str:
     barrier = "offset 0" if sql.postgres else ""
     minimum = sql.cast(str(1 << 54), "float8", "double")
     maximum = sql.cast(str(1 << 130), "float8", "double")
-    mantissa = call("split_part", native, "'e'", "1")
+    mantissa = sql.split_part(native, "'e'", "1")
     digits = call("replace", mantissa, "'.'", _EMPTY)
     trimmed = call("rtrim", call("ltrim", digits, "'-0'"), "'0'")
     coefficient = sql.text("coefficient")
@@ -486,9 +498,9 @@ def _rounded_float_sql(value: str, digits: int, sql: _NumericSql) -> str:
     next_digit = call("substr", "coeff", str(digits + 1), "1")
     # ascii('') is zero on both engines, so a missing next digit cannot carry.
     increment = op(call("ascii", next_digit), ">=", "53")
-    places = call("length", call("split_part", "mantissa", "'.'", "2"))
+    places = call("length", sql.split_part("mantissa", "'.'", "2"))
     has_exponent = op(call("strpos", "shortest", "'e'"), ">", "0")
-    exponent = sql.cast(call("split_part", "shortest", "'e'", "2"), "int4", "integer")
+    exponent = sql.cast(sql.split_part("shortest", "'e'", "2"), "int4", "integer")
     upper = sql.cast("'Infinity'", "float8", "double")
     lower = sql.cast("'-Infinity'", "float8", "double")
     return f"""(
@@ -500,7 +512,7 @@ def _rounded_float_sql(value: str, digits: int, sql: _NumericSql) -> str:
             select {call("ltrim", call("replace", "mantissa", "'.'", _EMPTY), "'-0'")} as raw,
               {op("exponent", "-", places)} as scale
             from (
-              select {call("split_part", "shortest", "'e'", "1")} as mantissa,
+              select {sql.split_part("shortest", "'e'", "1")} as mantissa,
                 case when {has_exponent} then {exponent} else 0 end as exponent
               from (select case when {op(value, "<>", "0")} and {op(value, ">", lower)}
                       and {op(value, "<", upper)} then {corrected} end

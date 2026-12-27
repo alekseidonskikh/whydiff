@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import struct
 from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
+import duckdb
 import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from tests.backends import unique_name
 from tests.float_oracle import bits64, decimal_token, float32, float64, half_up, shortest
+from tests.numeric_catalog_fixtures import (
+    DUCK_MACROS,
+    PG_FUNCTIONS,
+    install_duck_macros,
+    install_same_named_objects,
+)
 from whydiff.constants import CHECKSUM_MODULUS, LENGTH_SEPARATOR, NULL_TOKEN
 from whydiff.dialects import PostgresDialect
 from whydiff.dialects.numeric import (
@@ -22,6 +30,7 @@ from whydiff.dialects.numeric import (
     NumericEvidenceIssue,
     NumericSession,
     NumericSupport,
+    _NumericSql,
     decode_numeric_transport,
     float_shortest_sql,
     numeric_evidence,
@@ -36,6 +45,29 @@ from whydiff.normalize.reference_v2.numeric import canonical_numeric
 from whydiff.normalize.rules import PlanNormalizationRules
 
 _DECIMAL_WIDTHS = (4, 9, 18, 38)
+_RESOLUTION_COLUMNS = (
+    ("s", TypeFamily.INTEGER),
+    ("i", TypeFamily.INTEGER),
+    ("b", TypeFamily.INTEGER),
+    ("n", TypeFamily.DECIMAL),
+    ("r", TypeFamily.FLOAT),
+    ("d", TypeFamily.FLOAT),
+)
+_RESOLUTION_ROWS = (
+    (
+        -32768,
+        2147483647,
+        9007199254740993,
+        Decimal("-9.9950"),
+        float32(0x402B3333),
+        float64(0x4392790B28C3EBB6),
+    ),
+    (None, None, None, None, None, None),
+    (32767, -2147483648, -9223372036854775808, Decimal("99999999.9999"), math.inf, math.nan),
+    (0, 0, 9223372036854775807, Decimal("0.0000"), -math.inf, -0.0),
+    (1, -1, 0, Decimal("-0.0050"), 0.0, float64(1)),
+    (None, None, None, None, None, float.fromhex("0x1.da56a4b0835c0p+88")),
+)
 
 
 def engine_for(backend: Any) -> NumericEngine:
@@ -69,16 +101,26 @@ def encoded_token_sql(backend: Any, expr: str) -> str:
     return f"coalesce({dialect.byte_length_text_sql(expr)} || {separator} || {expr}, {null})"
 
 
-def _assert_numeric_resolution(backend: Any, engine: NumericEngine, table: str) -> None:
-    columns = (
-        ("s", TypeFamily.INTEGER, -32768),
-        ("i", TypeFamily.INTEGER, 2147483647),
-        ("b", TypeFamily.INTEGER, 9007199254740993),
-        ("n", TypeFamily.DECIMAL, Decimal("-9.9950")),
-        ("r", TypeFamily.FLOAT, float32(0x402B3333)),
-        ("d", TypeFamily.FLOAT, float64(0x4392790B28C3EBB6)),
+def _create_resolution_rows(backend: Any, table: str) -> None:
+    backend.execute(
+        f"create temporary table {table}(row_id integer, s smallint, i integer, "
+        "b bigint, n decimal(12, 4), r real, d double precision)"
     )
-    for column, family, original in columns:
+    backend.execute(
+        f"insert into {table} values "
+        "(1, -32768, 2147483647, 9007199254740993, -9.9950, 2.675, 3.327768586445736e17), "
+        "(2, null, null, null, null, null, null), "
+        "(3, 32767, -2147483648, -9223372036854775808, 99999999.9999, 'Infinity', 'NaN'), "
+        "(4, 0, 0, 9223372036854775807, 0.0000, '-Infinity', '-0.0'), "
+        "(5, 1, -1, 0, -0.0050, 0.0, '5e-324'), "
+        "(6, null, null, null, null, null, '5.7344e26')"
+    )
+
+
+def _assert_numeric_resolution(backend: Any, engine: NumericEngine, table: str) -> None:
+    for (column, family), originals in zip(
+        _RESOLUTION_COLUMNS, zip(*_RESOLUTION_ROWS, strict=True), strict=True
+    ):
         settings = (
             (
                 (CanonicalForm.FLOAT64_BITS, PlanNormalizationRules()),
@@ -93,17 +135,35 @@ def _assert_numeric_resolution(backend: Any, engine: NumericEngine, table: str) 
         )
         transport = numeric_transport_sql(column, engine, family)
         statements = [numeric_sql(column, engine, form, rules) for form, rules in settings]
-        first, second = backend.execute(
+        if family is TypeFamily.FLOAT:
+            widened = _NumericSql(engine).cast(column, "float8", "double")
+            statements.append(float_shortest_sql(widened, engine))
+        rows = backend.execute(
             f"select {transport}, {', '.join(statements)} from {table} order by row_id"
         )
-        raw, *canonical = first
-        native = decode_numeric_transport(raw, engine, family)
-        if isinstance(original, float):
-            assert isinstance(native, float) and bits64(native) == bits64(original)
-        else:
-            assert type(native) is type(original) and native == original
-        assert canonical == [canonical_numeric(original, form, rules) for form, rules in settings]
-        assert second == (None,) * (len(statements) + 1)
+        for (raw, *canonical), original in zip(rows, originals, strict=True):
+            native = decode_numeric_transport(raw, engine, family)
+            if isinstance(original, float):
+                assert isinstance(native, float)
+                assert (
+                    math.isnan(native)
+                    if math.isnan(original)
+                    else bits64(native) == bits64(original)
+                )
+            else:
+                assert type(native) is type(original) and native == original
+            if family is TypeFamily.FLOAT:
+                shortest_text = canonical.pop()
+                if original is None:
+                    assert shortest_text is None
+                else:
+                    assert isinstance(original, float)
+                    assert decimal_token(Decimal(shortest_text)) == decimal_token(
+                        Decimal(shortest(original))
+                    )
+            assert canonical == [
+                canonical_numeric(original, form, rules) for form, rules in settings
+            ]
 
 
 def test_numeric_resolution_with_same_named_catalog_objects(backend: Any) -> None:
@@ -112,49 +172,210 @@ def test_numeric_resolution_with_same_named_catalog_objects(backend: Any) -> Non
     schema = unique_name("d3a1_names")
     backend.execute("begin")
     try:
-        backend.execute(
-            f"create temporary table {table}(row_id integer, s smallint, i integer, "
-            "b bigint, n decimal(12, 4), r real, d double precision)"
-        )
-        backend.execute(
-            f"insert into {table} values "
-            "(1, -32768, 2147483647, 9007199254740993, -9.9950, 2.675, 3.327768586445736e17), "
-            "(2, null, null, null, null, null, null)"
-        )
+        _create_resolution_rows(backend, table)
         _assert_numeric_resolution(backend, engine, table)
-        backend.execute(f"create schema {schema}")
+        session = observed_session(backend)
+        install_same_named_objects(backend.execute, engine, schema)
         if engine is NumericEngine.POSTGRES:
-            backend.execute(f"create type {schema}.float8 as enum ('fixture')")
-            backend.execute(
-                f"create function {schema}.ascii(text) returns integer "
-                "language sql immutable strict as 'select 1'"
-            )
-            backend.execute(
-                f"create function {schema}.float8send(double precision) returns bytea "
-                "language sql immutable strict as 'select pg_catalog.decode('''', ''hex'')'"
-            )
-            backend.execute(
-                f"create function {schema}.other_subtract(integer, integer) returns integer "
-                "language sql immutable strict as 'select 1'"
-            )
-            backend.execute(
-                f"create operator {schema}.- (leftarg = integer, rightarg = integer, "
-                f"function = {schema}.other_subtract)"
-            )
-            backend.execute(f"set local search_path to {schema}, pg_catalog, pg_temp")
-            assert backend.execute("select ascii('A'), 8 - 2") == [(1, 1)]
+            assert backend.execute("select ascii('A'), 8 - 2, 1 = 1, 7 & 3, 'x' || 'y'") == [
+                (1, 1, False, 1, "fixture")
+            ]
+            assert backend.execute(
+                "select ('A' collate \"C\") operator(pg_catalog.=) 'a', "
+                "('A' collate pg_catalog.\"C\") operator(pg_catalog.=) 'a'"
+            ) == [(True, False)]
         else:
-            backend.execute(f"create type {schema}.\"double\" as enum ('fixture')")
-            backend.execute(f"create macro {schema}.printf(a, b) as 'fixture'")
-            backend.execute(f'create macro {schema}."-"(a, b) as 1')
-            backend.execute(f"create macro {schema}.\"||\"(a, b) as 'fixture'")
-            backend.execute(f"set search_path = '{schema},main'")
             assert backend.execute("select printf('%d', 2), 8 - 2, 'x' || 'y'") == [
                 ("fixture", 1, "fixture")
             ]
+            assert backend.execute('select "="(1,1), 1=1') == [(False, True)]
+        assert observed_session(backend) == session
         _assert_numeric_resolution(backend, engine, table)
     finally:
         backend.execute("rollback")
+
+
+@pytest.mark.parametrize("engine", list(NumericEngine))
+def test_numeric_sql_qualifies_catalog_references(engine: NumericEngine) -> None:
+    sql = _NumericSql(engine)
+    queries = [
+        numeric_session_sql(engine),
+        numeric_transport_sql("v", engine, TypeFamily.FLOAT),
+        float_shortest_sql("x", engine),
+        numeric_sql("v", engine, CanonicalForm.EXACT_DECIMAL, PlanNormalizationRules()),
+        numeric_sql(
+            "v", engine, CanonicalForm.EXACT_DECIMAL, PlanNormalizationRules(decimal_scale=2)
+        ),
+        numeric_sql("v", engine, CanonicalForm.FLOAT64_BITS, PlanNormalizationRules()),
+        numeric_sql(
+            "v", engine, CanonicalForm.FLOAT64_ROUNDED, PlanNormalizationRules(float_digits=17)
+        ),
+    ]
+    source = re.sub(r"'(?:[^']|'')*'", "''", "\n".join(queries))
+    prefix = f"{sql.schema}."
+    assert set(re.findall(r"::([\w.]+)", source))
+    assert all(target.startswith(prefix) for target in re.findall(r"::([\w.]+)", source))
+    if engine is NumericEngine.POSTGRES:
+        names = {name for name, _, _ in PG_FUNCTIONS}
+        assert set(re.findall(r"\bcollate\s+([^\s)]+)", source)) == {'pg_catalog."C"'}
+        without_operators = re.sub(r"operator\(pg_catalog\.[<>=+*/&|\-]+\)", "", source)
+        without_operators = re.sub(r"\bselect\s+\*", "select", without_operators)
+        assert not re.search(r"[<>=+*/&|\-]", without_operators)
+    else:
+        names = set(DUCK_MACROS) | {"pragma_version"}
+        assert not re.search(r"\b(?:split_part|array_extract)\s*\(", source)
+        assert not re.search(r"\[\s*\d", source)
+        assert "try_cast(" in source and " as system.main.bigint)" in source
+        assert "system.main.list_value(" in source
+    for name in sorted(names):
+        rendered = name if name.isidentifier() else f'"{name}"'
+        calls = re.finditer(rf"(?<!\w){re.escape(rendered)}\s*\(", source)
+        for call in calls:
+            assert source[: call.start()].endswith(prefix), name
+
+
+@pytest.mark.duckdb
+@pytest.mark.parametrize(
+    ("primitive", "probe", "expected"),
+    [
+        ("string_split", "string_split('a.b', '.')", ["fixture"]),
+        ("array_extract", "array_extract(['a', 'b'], 1)", "fixture"),
+        ("list_value", "[" + ", ".join(str(i) for i in range(24)) + "]", [1]),
+    ],
+)
+def test_duckdb_numeric_implicit_primitives_are_bypassed(
+    duckdb_backend: Any, primitive: str, probe: str, expected: object
+) -> None:
+    table = unique_name("d3a1_numeric_dependency")
+    schema = unique_name("d3a1_dependency")
+    _create_resolution_rows(duckdb_backend, table)
+    install_duck_macros(duckdb_backend.execute, schema, (primitive,))
+    assert duckdb_backend.execute(f"select {probe}") == [(expected,)]
+    if primitive == "array_extract":
+        # A subscript binds a scalar function before it can expand a macro.
+        with pytest.raises(duckdb.BinderException, match="array_extract is not a scalar function"):
+            duckdb_backend.execute("select ['a', 'b'][1]")
+    _assert_numeric_resolution(duckdb_backend, NumericEngine.DUCKDB, table)
+
+
+@pytest.mark.duckdb
+@pytest.mark.parametrize(
+    ("value", "delimiter", "index", "expected"),
+    [
+        (None, ".", 1, None),
+        ("a.b", None, 1, None),
+        ("a.b", ".", None, None),
+        ("", ".", 1, ""),
+        ("a..b", ".", 2, ""),
+        ("a.", ".", 2, ""),
+        ("a.b", ".", 2, "b"),
+        ("a.b", ".", -1, "b"),
+        ("a.b", ".", 3, ""),
+        ("a.b", ".", -3, ""),
+        ("a.b", ".", 0, ""),
+        ("ab", "", 2, "b"),
+    ],
+)
+def test_duckdb_split_part_preserves_native_contract(
+    duckdb_backend: Any,
+    value: str | None,
+    delimiter: str | None,
+    index: int | None,
+    expected: str | None,
+) -> None:
+    sql = _NumericSql(NumericEngine.DUCKDB)
+    literal = duckdb_backend.dialect.literal
+    args = (
+        literal(value) if value is not None else "null::varchar",
+        literal(delimiter) if delimiter is not None else "null::varchar",
+        str(index) if index is not None else "null::bigint",
+    )
+    equivalent = sql.split_part(*args)
+    assert duckdb_backend.execute(f"select {equivalent}, split_part({', '.join(args)})") == [
+        (expected, expected)
+    ]
+
+
+@pytest.mark.postgres
+def test_postgres_numeric_objects_have_expected_catalog_signatures(postgres: Any) -> None:
+    for name, args, result in PG_FUNCTIONS:
+        qualified_args = ",".join(f"pg_catalog.{arg}" for arg in args)
+        signature = f'pg_catalog."{name}"({qualified_args})'
+        rows = postgres.execute(f"""
+            select n.nspname, p.proname, t.typname, p.prokind
+            from pg_catalog.pg_proc p
+            join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+            join pg_catalog.pg_type t on t.oid = p.prorettype
+            where p.oid = pg_catalog.to_regprocedure('{signature}')
+        """)
+        assert rows == [("pg_catalog", name, result, "f")]
+    assert postgres.execute("""
+        select n.nspname, c.collname, c.collprovider, c.collisdeterministic
+        from pg_catalog.pg_collation c
+        join pg_catalog.pg_namespace n on n.oid = c.collnamespace
+        where c.oid = 'pg_catalog."C"'::pg_catalog.regcollation
+    """) == [("pg_catalog", "C", "c", True)]
+    assert postgres.execute("""
+        select n.nspname, t.typelem::pg_catalog.regtype::pg_catalog.text,
+               t.typsubscript::pg_catalog.regproc::pg_catalog.text
+        from pg_catalog.pg_type t
+        join pg_catalog.pg_namespace n on n.oid = t.typnamespace
+        where t.oid = 'pg_catalog.int8[]'::pg_catalog.regtype
+    """) == [("pg_catalog", "bigint", "array_subscript_handler")]
+
+
+@pytest.mark.duckdb
+def test_duckdb_numeric_primitives_have_native_catalog_signatures(duckdb_backend: Any) -> None:
+    rows = duckdb_backend.execute("""
+        select database_name, schema_name, function_name, function_type,
+               parameter_types, return_type, varargs, macro_definition
+        from system.main.duckdb_functions()
+        where database_name = 'system' and schema_name = 'main' and internal
+    """)
+    signatures = {
+        (name, kind, tuple(args), result)
+        for _, _, name, kind, args, result, _, definition in rows
+        if definition is None
+    }
+    scalar = {
+        ("ascii", ("VARCHAR",), "INTEGER"),
+        ("abs", ("DOUBLE",), "DOUBLE"),
+        ("strpos", ("VARCHAR", "VARCHAR"), "BIGINT"),
+        ("left", ("VARCHAR", "BIGINT"), "VARCHAR"),
+        ("right", ("VARCHAR", "BIGINT"), "VARCHAR"),
+        ("substr", ("VARCHAR", "BIGINT"), "VARCHAR"),
+        ("substr", ("VARCHAR", "BIGINT", "BIGINT"), "VARCHAR"),
+        ("length", ("VARCHAR",), "BIGINT"),
+        ("repeat", ("VARCHAR", "BIGINT"), "VARCHAR"),
+        ("ltrim", ("VARCHAR", "VARCHAR"), "VARCHAR"),
+        ("rtrim", ("VARCHAR", "VARCHAR"), "VARCHAR"),
+        ("replace", ("VARCHAR", "VARCHAR", "VARCHAR"), "VARCHAR"),
+        ("string_split", ("VARCHAR", "VARCHAR"), "VARCHAR[]"),
+        ("array_extract", ("T[]", "BIGINT"), "T"),
+        ("list_extract", ("T[]", "BIGINT"), "T"),
+        ("list_value", ("T",), "T[]"),
+        ("least", ("ANY",), "ANY"),
+        ("mod", ("BIGINT", "BIGINT"), "BIGINT"),
+        ("printf", ("VARCHAR",), "VARCHAR"),
+        ("current_setting", ("VARCHAR",), "ANY"),
+        ("||", ("ANY", "ANY"), "ANY"),
+        *(
+            (op, ("BIGINT", "BIGINT"), "BIGINT")
+            for op in ("+", "-", "*", "//", "&", "|", "<<", ">>")
+        ),
+        *((op, ("ANY", "ANY"), "BOOLEAN") for op in ("=", "!=", ">", ">=", "<", "<=")),
+    }
+    assert {(name, "scalar", params, result) for name, params, result in scalar} <= signatures
+    assert {
+        (name, varargs)
+        for _, _, name, _, _, _, varargs, _ in rows
+        if name in {"list_value", "least", "printf"} and varargs is not None
+    } == {("list_value", "T"), ("least", "ANY"), ("printf", "ANY")}
+    assert ("pragma_version", "table", (), None) in signatures
+    ((kind, definition),) = [
+        (kind, definition) for _, _, name, kind, _, _, _, definition in rows if name == "split_part"
+    ]
+    assert kind == "macro" and "string_split(" in definition
 
 
 def test_numeric_parity_and_checksum(backend: Any) -> None:
