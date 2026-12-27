@@ -10,7 +10,6 @@ from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
-import duckdb
 import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
@@ -252,8 +251,10 @@ def test_duckdb_numeric_implicit_primitives_are_bypassed(
     install_duck_macros(duckdb_backend.execute, schema, (primitive,))
     assert duckdb_backend.execute(f"select {probe}") == [(expected,)]
     if primitive == "array_extract":
+        from duckdb import BinderException
+
         # A subscript binds a scalar function before it can expand a macro.
-        with pytest.raises(duckdb.BinderException, match="array_extract is not a scalar function"):
+        with pytest.raises(BinderException, match="array_extract is not a scalar function"):
             duckdb_backend.execute("select ['a', 'b'][1]")
     _assert_numeric_resolution(duckdb_backend, NumericEngine.DUCKDB, table)
 
