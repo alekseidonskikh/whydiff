@@ -111,6 +111,11 @@ def _not_verified(issue: PhaseIssue) -> PhaseEvidence:
 
 
 def _phase_evidence(session: ScalarSession, spec: TypeSpec, *, transport: bool) -> PhaseEvidence:
+    if session.engine is ScalarEngine.POSTGRES and spec.family is TypeFamily.ENUM:
+        if session.server_encoding != "UTF8":
+            return _not_verified(PhaseIssue.SERVER_ENCODING)
+        if transport and session.client_encoding != "UTF8":
+            return _not_verified(PhaseIssue.CLIENT_ENCODING)
     reviewed = session.reviewed_l2_primitives if transport else session.reviewed_l1_primitives
     if not reviewed:
         return _not_verified(PhaseIssue.SQL_PRIMITIVES)
@@ -142,14 +147,6 @@ def scalar_evidence(
     if not session.reviewed_build or (session.version, session.build) != _BUILDS[session.engine]:
         issue = _not_verified(PhaseIssue.BUILD)
         return ScalarEvidence(issue, issue)
-    if session.engine is ScalarEngine.POSTGRES and spec.family is TypeFamily.ENUM:
-        if session.server_encoding != "UTF8":
-            issue = _not_verified(PhaseIssue.SERVER_ENCODING)
-            return ScalarEvidence(issue, issue)
-        if session.client_encoding != "UTF8":
-            issue = _not_verified(PhaseIssue.CLIENT_ENCODING)
-            return ScalarEvidence(issue, issue)
-
     l1 = _phase_evidence(session, spec, transport=False)
     l2 = _phase_evidence(session, spec, transport=True)
     if l1.status is not PhaseStatus.VERIFIED or l2.status is not PhaseStatus.VERIFIED:
@@ -176,9 +173,9 @@ def scalar_sql(
 
     if engine is ScalarEngine.POSTGRES:
         if spec.family is TypeFamily.ENUM:
-            # A user can define an explicit cast from their enum to text.
-            return f"pg_catalog.enum_send(({expr}))"
-        if spec.family is TypeFamily.UUID:
+            # Use server-encoded bytes without invoking a user-defined cast.
+            value = f"pg_catalog.textin(pg_catalog.enum_out(({expr})))"
+        elif spec.family is TypeFamily.UUID:
             value = f"pg_catalog.textin(pg_catalog.uuid_out(({expr})))"
         else:
             value = f"pg_catalog.encode(({expr}), 'hex'::pg_catalog.text)"

@@ -460,6 +460,13 @@ The internal v2 numeric work pins SQL primitive resolution for PostgreSQL and
 DuckDB. The public comparison uses the normalization and hash described above.
 [PR #64](https://github.com/alekseidonskikh/whydiff/pull/64)
 
+D3c adds internal canonical forms for native UUIDs, binary values, and enum
+labels. Reviewed PostgreSQL and DuckDB builds have separate SQL and transport
+evidence for UUIDs and enums. PostgreSQL enum canonicalization uses server
+UTF-8, and exact enum transport also requires client UTF-8. Binary capability
+confirmation depends on the planned size checks.
+[PR #65](https://github.com/alekseidonskikh/whydiff/pull/65)
+
 | Version | Focus |
 |---------|-------|
 | 0.1 | Harden PostgreSQL/Greenplum and DuckDB comparison: strict keys, type planning, hash guarantees, resource limits, connection/report security and release tests |

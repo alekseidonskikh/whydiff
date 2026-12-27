@@ -90,13 +90,23 @@ def test_unbounded_binary_does_not_confirm(
     assert not result.confirmations
 
 
-def test_postgres_enum_requires_utf8_at_both_ends() -> None:
-    for session, issue in (
-        (replace(_PG_SESSION, server_encoding="LATIN1"), PhaseIssue.SERVER_ENCODING),
-        (replace(_PG_SESSION, client_encoding="LATIN1"), PhaseIssue.CLIENT_ENCODING),
-    ):
-        result = scalar_evidence(session, _PG_ENUM, CanonicalForm.ENUM_LABEL, _RULES)
-        assert result.l1.issue is result.l2.issue is issue
+def test_postgres_enum_requires_utf8_server_for_both_phases() -> None:
+    session = replace(_PG_SESSION, server_encoding="LATIN1")
+    result = scalar_evidence(session, _PG_ENUM, CanonicalForm.ENUM_LABEL, _RULES)
+    assert result.l1.issue is result.l2.issue is PhaseIssue.SERVER_ENCODING
+    assert not result.confirmations
+
+
+@pytest.mark.parametrize("client_encoding", ["UTF8", "LATIN1", "WIN1252", None])
+def test_postgres_enum_requires_utf8_client_for_l2_only(client_encoding: str | None) -> None:
+    session = replace(_PG_SESSION, client_encoding=client_encoding)
+    result = scalar_evidence(session, _PG_ENUM, CanonicalForm.ENUM_LABEL, _RULES)
+    assert result.l1.status is PhaseStatus.VERIFIED
+    if client_encoding == "UTF8":
+        assert result.l2.status is PhaseStatus.VERIFIED
+        assert result.confirmations
+    else:
+        assert result.l2.issue is PhaseIssue.CLIENT_ENCODING
         assert not result.confirmations
 
 

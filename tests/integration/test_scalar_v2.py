@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
@@ -20,7 +21,7 @@ from whydiff.dialects.scalar import (
     scalar_sql,
     scalar_transport_sql,
 )
-from whydiff.dialects.text_boolean import PhaseIssue
+from whydiff.dialects.text_boolean import PhaseIssue, PhaseStatus
 from whydiff.engine.planner import (
     CanonicalForm,
     ColumnRole,
@@ -248,9 +249,11 @@ def test_duckdb_enum_code_widths(duckdb_backend: DuckDBBackend, count: int) -> N
         _check_value(duckdb_backend, _enum_value("d3c_many", label), spec, label)
 
 
-def _session(backend: Any) -> ScalarSession:
+def _session(backend: Any, *, probe_build: bool = False) -> ScalarSession:
     engine = _engine(backend)
-    ((version, build, *encodings),) = backend.execute(scalar_session_sql(engine))
+    # Older DuckDB releases can report a build through the PRAGMA statement.
+    sql = "pragma version" if probe_build and engine is _DUCK else scalar_session_sql(engine)
+    ((version, build, *encodings),) = backend.execute(sql)
     if engine is _PG:
         import psycopg
         from psycopg import pq
@@ -262,11 +265,26 @@ def _session(backend: Any) -> ScalarSession:
         transport = f"duckdb {duckdb.__version__}"
     return ScalarSession(
         engine, version, build,
-        server_encoding=encodings[0] if encodings else None,
-        client_encoding=encodings[1] if encodings else None,
+        server_encoding=encodings[0] if engine is _PG else None,
+        client_encoding=encodings[1] if engine is _PG else None,
         transport_build=transport, reviewed_build=True, reviewed_l1_primitives=True,
         reviewed_l2_primitives=True, reviewed_transport=True,
     )  # fmt: skip
+
+
+def _require_reviewed_session(backend: Any) -> None:
+    session = _session(backend, probe_build=True)
+    uuid = _spec(session.engine, TypeFamily.UUID)
+    evidence = scalar_evidence(session, uuid, CanonicalForm.UUID, _RULES)
+    if evidence.l1.issue is PhaseIssue.BUILD:
+        reason = f"Scalar conformance requires a reviewed {session.engine} build"
+    elif evidence.l2.issue is PhaseIssue.TRANSPORT:
+        reason = f"Scalar conformance requires a reviewed {session.engine} transport"
+    else:
+        return
+    if os.environ.get("WHYDIFF_REQUIRE_BACKENDS") == "1":
+        pytest.fail(reason, pytrace=False)
+    pytest.skip(reason)
 
 
 @pytest.mark.postgres
@@ -274,6 +292,8 @@ def _session(backend: Any) -> ScalarSession:
 def test_scalar_planner_and_cross_backend_parity(
     postgres: PsycopgBackend, duckdb_backend: DuckDBBackend
 ) -> None:
+    _require_reviewed_session(postgres)
+    _require_reviewed_session(duckdb_backend)
     left = (_PG, postgres)
     right = (_DUCK, duckdb_backend)
     for (a, a_db), (b, b_db) in ((left, right), (right, left)):
@@ -322,6 +342,7 @@ def test_scalar_planner_and_cross_backend_parity(
 
 @pytest.mark.duckdb
 def test_duckdb_exact_primitives_and_shadowed_macros(duckdb_backend: DuckDBBackend) -> None:
+    _require_reviewed_session(duckdb_backend)
     execute = duckdb_backend.execute
     rows = execute("""
         select function_name, parameter_types, return_type, function_type,
@@ -370,6 +391,7 @@ def test_duckdb_exact_primitives_and_shadowed_macros(duckdb_backend: DuckDBBacke
 
 @pytest.mark.postgres
 def test_postgres_exact_primitives_and_enum_cast(postgres: PsycopgBackend) -> None:
+    _require_reviewed_session(postgres)
     execute = postgres.execute
     rows = execute("""
         select p.proname, pg_catalog.oidvectortypes(p.proargtypes),
@@ -378,21 +400,22 @@ def test_postgres_exact_primitives_and_enum_cast(postgres: PsycopgBackend) -> No
         join pg_catalog.pg_namespace n on n.oid = p.pronamespace
         join pg_catalog.pg_type t on t.oid = p.prorettype
         where n.nspname = 'pg_catalog' and p.proname in
-            ('enum_send', 'uuid_out', 'uuid_send', 'textin', 'encode', 'convert_to')
+            ('enum_out', 'uuid_out', 'uuid_send', 'textin', 'encode', 'convert_to')
         order by p.proname
     """)
     assert rows == [
         ("convert_to", "text, name", "bytea", True, "pg_convert_to"),
         ("encode", "bytea, text", "text", True, "binary_encode"),
-        ("enum_send", "anyenum", "bytea", True, "enum_send"),
+        ("enum_out", "anyenum", "cstring", True, "enum_out"),
         ("textin", "cstring", "text", True, "textin"),
         ("uuid_out", "uuid", "cstring", True, "uuid_out"),
         ("uuid_send", "uuid", "bytea", True, "uuid_send"),
     ]
-    with _enum(postgres, ("é",)) as (name, spec):
+    with _enum(postgres, ("", "é", "€", "😀")) as (name, spec):
         execute("create schema d3c_shadow")
         for signature, result_type, constant in (
-            (f"enum_send({name})", "bytea", "'wrong'::bytea"),
+            (f"enum_out({name})", "text", "'wrong'"),
+            ("textin(text)", "text", "'wrong'"),
             ("uuid_send(uuid)", "bytea", "'wrong'::bytea"),
             ("convert_to(text, name)", "bytea", "'wrong'::bytea"),
             ("encode(bytea, text)", "text", "'wrong'"),
@@ -409,9 +432,11 @@ def test_postgres_exact_primitives_and_enum_cast(postgres: PsycopgBackend) -> No
         execute("create type d3c_shadow.name as enum ('UTF8')")
         execute("set local search_path to d3c_shadow, pg_catalog")
         execute("set local bytea_output = 'escape'")
-        assert execute(f"select enum_send('é'::{name}), ('é'::{name})::pg_catalog.text") == [
-            (b"wrong", "wrong")
-        ]
+        assert execute(
+            f"select enum_out('é'::{name}), ('é'::{name})::pg_catalog.text, "
+            "textin('fixture'::pg_catalog.text), "
+            "convert_to('fixture'::pg_catalog.text, 'UTF8'::pg_catalog.name)"
+        ) == [("wrong", "wrong", "wrong", b"wrong")]
         assert execute("select current_setting('server_encoding'), version()") == [
             ("wrong", "wrong")
         ]
@@ -429,7 +454,51 @@ def test_postgres_exact_primitives_and_enum_cast(postgres: PsycopgBackend) -> No
             _spec(_PG, TypeFamily.BINARY),
             b"\xff",
         )
-        execute("set local client_encoding = 'LATIN1'")
-        assert scalar_evidence(
-            _session(postgres), spec, CanonicalForm.ENUM_LABEL, _RULES
-        ).l1.issue is (PhaseIssue.CLIENT_ENCODING)
+        _check_postgres_enum_encoding_changes(postgres, name, spec)
+
+
+def _check_postgres_enum_encoding_changes(
+    postgres: PsycopgBackend, name: str, spec: TypeSpec
+) -> None:
+    from psycopg.errors import UntranslatableCharacter
+
+    execute = postgres.execute
+    form = CanonicalForm.ENUM_LABEL
+    execute("set local client_encoding = 'UTF8'")
+    initial = scalar_evidence(_session(postgres), spec, form, _RULES)
+    assert initial.confirmations
+    l1 = scalar_sql("v", _PG, spec, form, _RULES)
+    l2 = scalar_transport_sql("v", _PG, spec)
+    labels = (None, "", "é", "€", "😀")
+    execute(f"create temp table d3c_encoding_values (n pg_catalog.int4, v {name})")
+    values = ", ".join(
+        f"({index}, {_literal(label) if label is not None else 'null'})"
+        for index, label in enumerate(labels)
+    )
+    execute(f"insert into d3c_encoding_values values {values}")
+    expected = [(canonical_enum_label(label),) for label in labels]
+
+    for encoding, unrepresentable in (("LATIN1", (3, 4)), ("WIN1252", (4,)), ("UTF8", ())):
+        execute(f"set local client_encoding = '{encoding}'")
+        observed = _session(postgres)
+        assert observed.client_encoding == encoding
+        current = scalar_evidence(observed, spec, form, _RULES)
+        assert current.l1.status is PhaseStatus.VERIFIED
+        assert execute(f"select {l1} from d3c_encoding_values order by n") == expected
+
+        if encoding == "UTF8":
+            assert current == initial
+            assert execute(f"select {l2} from d3c_encoding_values order by n") == [
+                (label,) for label in labels
+            ]
+        else:
+            assert current.l2.issue is PhaseIssue.CLIENT_ENCODING
+            assert not current.confirmations
+            for index in unrepresentable:
+                execute("savepoint d3c_untranslatable")
+                try:
+                    with pytest.raises(UntranslatableCharacter):
+                        execute(f"select {l2} from d3c_encoding_values where n = {index}")
+                finally:
+                    execute("rollback to savepoint d3c_untranslatable")
+                    execute("release savepoint d3c_untranslatable")
