@@ -456,6 +456,10 @@ The roadmap below is planned work, not a list of supported features or release
 commitments. The current priority is correctness and security of the existing
 engine before adding new strategies and sources.
 
+The internal v2 numeric work pins SQL primitive resolution for PostgreSQL and
+DuckDB. The public comparison uses the normalization and hash described above.
+[PR #64](https://github.com/alekseidonskikh/whydiff/pull/64)
+
 | Version | Focus |
 |---------|-------|
 | 0.1 | Harden PostgreSQL/Greenplum and DuckDB comparison: strict keys, type planning, hash guarantees, resource limits, connection/report security and release tests |
