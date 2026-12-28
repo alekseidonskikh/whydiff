@@ -1,8 +1,16 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 
 from whydiff.diagnose.common import Pair, _count, _most_common
+
+# These v2 tokens are outside the legacy timestamp renderer's output.
+_V2_TIMESTAMP = re.compile(r"^[+-][0-9]{7}-|\.[0-9]{7,9}$|Z$")
+
+
+def _legacy_timestamp_pair(x: str, y: str) -> bool:
+    return _V2_TIMESTAMP.search(x) is None and _V2_TIMESTAMP.search(y) is None
 
 
 def _ts(value: str) -> dt.datetime:
@@ -26,7 +34,7 @@ def _fmt_delta(delta: dt.timedelta) -> str:
 def _time_shift(pairs: list[Pair]) -> tuple[int, str, str] | None:
     deltas: list[object] = []
     for x, y in pairs:
-        if x is not None and y is not None:
+        if x is not None and y is not None and _legacy_timestamp_pair(x, y):
             deltas.append(_ts(y) - _ts(x))
     top = _most_common(deltas)
     if top is None:
@@ -49,7 +57,11 @@ def _time_precision(pairs: list[Pair]) -> tuple[int, str, str] | None:
         width = 19 if digits == 0 else 20 + digits
 
         def truncated(x: str, y: str, width: int = width) -> bool:
-            return x[:width] == y[:width] and set(y[width:].lstrip(".")) <= {"0"}
+            return (
+                _legacy_timestamp_pair(x, y)
+                and x[:width] == y[:width]
+                and set(y[width:].lstrip(".")) <= {"0"}
+            )
 
         n = _count(pairs, truncated)
         if n and (best is None or n >= best[0]):

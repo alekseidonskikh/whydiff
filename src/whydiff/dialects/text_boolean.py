@@ -53,6 +53,7 @@ class PhaseIssue(StrEnum):
     SQL_PRIMITIVES = "sql_primitives"
     SERVER_ENCODING = "server_encoding"
     CLIENT_ENCODING = "client_encoding"
+    SESSION_SETTINGS = "session_settings"
     SQL_VALUE_RANGE = "sql_value_range"
     TRANSPORT = "transport"
     TRANSPORT_VALUE_RANGE = "transport_value_range"
