@@ -15,7 +15,7 @@ from whydiff.dialects.temporal import (
     temporal_sql,
     temporal_transport_sql,
 )
-from whydiff.dialects.text_boolean import PhaseIssue, PhaseStatus
+from whydiff.dialects.text_boolean import PhaseEvidence, PhaseIssue, PhaseStatus
 from whydiff.engine.planner import CanonicalForm, Capability, CapabilityConfirmation
 from whydiff.model import NativeType, TemporalParams, TypeFamily, TypeSpec
 from whydiff.normalize.reference_v2.temporal import TemporalInfinity
@@ -104,6 +104,82 @@ _SESSION = TemporalSession(
     reviewed_l2_primitives=True,
     reviewed_transport=True,
 )
+_PG_SESSION = TemporalSession(
+    _PG,
+    "160016",
+    "PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, "
+    "compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+    server_encoding="UTF8",
+    client_encoding="UTF8",
+    transport_build="psycopg 3.3.9/binary/180006",
+    reviewed_build=True,
+    reviewed_l1_primitives=True,
+    reviewed_l2_primitives=True,
+    reviewed_transport=True,
+)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        pytest.param(_timestamp(-2), id="typmod-too-low"),
+        pytest.param(_timestamp(7), id="typmod-too-high"),
+        pytest.param(
+            replace(_timestamp(-1), native=replace(_timestamp(-1).native, typmod=None)),
+            id="typmod-missing",
+        ),
+        pytest.param(
+            replace(_timestamp(3), params=TemporalParams(6)), id="declared-precision-mismatch"
+        ),
+        pytest.param(
+            replace(_timestamp(-1), params=TemporalParams(0)), id="default-precision-mismatch"
+        ),
+        pytest.param(
+            replace(
+                _timestamp(3), native=replace(_timestamp(3).native, identity=("pg_catalog", "date"))
+            ),
+            id="incorrect-type-name",
+        ),
+        pytest.param(
+            replace(
+                _timestamp(3),
+                native=replace(_timestamp(3).native, identity=("public", "timestamp")),
+            ),
+            id="incorrect-type-schema",
+        ),
+    ],
+)
+def test_postgres_rejects_invalid_temporal_metadata(spec: TypeSpec) -> None:
+    observed = temporal_evidence(_PG_SESSION, spec, _TS, _RULES)
+    refused = PhaseEvidence(PhaseStatus.UNSUPPORTED, PhaseIssue.NATIVE_TYPE)
+    assert observed.l1 == observed.l2 == refused
+    assert not observed.confirmations
+
+
+@pytest.mark.parametrize(
+    ("options", "l1_issue", "l2_issue"),
+    [
+        ({"server_encoding": None}, PhaseIssue.SERVER_ENCODING, PhaseIssue.SERVER_ENCODING),
+        ({"server_encoding": "LATIN1"}, PhaseIssue.SERVER_ENCODING, PhaseIssue.SERVER_ENCODING),
+        ({"client_encoding": None}, None, PhaseIssue.CLIENT_ENCODING),
+        ({"client_encoding": "SQL_ASCII"}, None, PhaseIssue.CLIENT_ENCODING),
+        ({"reviewed_l1_primitives": False}, PhaseIssue.SQL_PRIMITIVES, None),
+        ({"reviewed_l2_primitives": False}, None, PhaseIssue.SQL_PRIMITIVES),
+        ({"reviewed_transport": False}, None, PhaseIssue.TRANSPORT),
+        ({"transport_build": "psycopg 3.3.9/python/180006"}, None, PhaseIssue.TRANSPORT),
+        ({"reviewed_build": False}, PhaseIssue.BUILD, PhaseIssue.BUILD),
+        ({"version": "160015"}, PhaseIssue.BUILD, PhaseIssue.BUILD),
+        ({"build": "other build"}, PhaseIssue.BUILD, PhaseIssue.BUILD),
+    ],
+)
+def test_postgres_requires_evidence_for_both_phases(
+    options: dict[str, Any], l1_issue: PhaseIssue | None, l2_issue: PhaseIssue | None
+) -> None:
+    observed = temporal_evidence(replace(_PG_SESSION, **options), _timestamp(3), _TS, _RULES)
+    for phase, issue in ((observed.l1, l1_issue), (observed.l2, l2_issue)):
+        status = PhaseStatus.VERIFIED if issue is None else PhaseStatus.NOT_VERIFIED
+        assert phase == PhaseEvidence(status, issue)
+    assert not observed.confirmations
 
 
 @pytest.mark.parametrize(

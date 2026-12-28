@@ -251,11 +251,13 @@ def test_calendar_golden_columns_and_constants(backend: Any) -> None:
     engine = _DUCK if isinstance(backend, DuckDBBackend) else _PG
     table, col, _ = _catalog(backend, "date")
     spec = _spec(col)
-    before_era = "0001-01-01 BC" if engine is _PG else "0001-01-01 (BC)"
-    bc44 = "0044-03-15 BC" if engine is _PG else "0044-03-15 (BC)"
+    bc = "BC" if engine is _PG else "(BC)"
     cases = (
-        (before_era, b"+0000000-01-01"),
-        (bc44, b"-0000043-03-15"),
+        (f"0001-01-01 {bc}", b"+0000000-01-01"),
+        (f"0001-02-28 {bc}", b"+0000000-02-28"),
+        (f"0001-02-29 {bc}", b"+0000000-02-29"),
+        (f"0001-03-01 {bc}", b"+0000000-03-01"),
+        (f"0044-03-15 {bc}", b"-0000043-03-15"),
         ("0001-01-01", b"0001-01-01"),
         ("0044-03-15", b"0044-03-15"),
         ("1500-03-01", b"1500-03-01"),
