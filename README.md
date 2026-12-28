@@ -435,6 +435,10 @@ current implementation is not an exact cross-database comparison:
   Timestamp normalization currently keeps at most six fractional digits.
   The current normalization can also lose the era of dates before the
   common era and the sub-microsecond precision of nanosecond timestamps.
+- On DuckDB 2.0.1, the public comparison can fail for `TIMESTAMP_S` and
+  `TIMESTAMP_MS`. Its `strftime` call implicitly converts them to
+  `TIMESTAMP_NS`, whose range is narrower. Dates such as `1600-01-01` and
+  `9999-12-31` are valid in the source types and exceed that range.
 - Comparisons involving DuckDB 2.0.1 can report equal decimal values as
   different when a `DECIMAL(p,p)` column is compared with another decimal
   type or a PostgreSQL column. The database text can differ by a leading
@@ -466,6 +470,12 @@ evidence for UUIDs and enums. PostgreSQL enum canonicalization uses server
 UTF-8, and exact enum transport also requires client UTF-8. Binary capability
 confirmation depends on the planned size checks.
 [PR #65](https://github.com/alekseidonskikh/whydiff/pull/65)
+
+D4 adds internal canonical forms and exact transport for native dates, wall
+times, and UTC instants on reviewed PostgreSQL and DuckDB builds. It covers
+extended years and keeps all nine digits of DuckDB nanosecond timestamps.
+The v2 temporal projections are available for isolated use in the type
+planner and are pending integration with the public comparison.
 
 | Version | Focus |
 |---------|-------|

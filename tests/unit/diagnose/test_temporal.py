@@ -42,3 +42,13 @@ def test_subsecond_time_shift() -> None:
     found = run(F.TIMESTAMP, [(ts(h, micro="123456"), ts(h, micro="123457")) for h in range(5)])
     assert kinds(found) == ["time_shift"]
     assert "+00:00:00.000001" in found[0].message
+
+
+def test_v2_timestamp_tokens_do_not_create_legacy_hypotheses() -> None:
+    for source, target in (
+        ("1969-12-31T23:59:59.999999998", "1969-12-31T23:59:59.999999999"),
+        ("+0010000-01-01T00:00:00.123456000", "+0010000-01-01T00:00:00.123000000"),
+        ("2000-01-01T00:00:00Z", "2000-01-01T01:00:00Z"),
+    ):
+        assert source != target
+        assert run(F.TIMESTAMP, [(source, target)] * 5) == []
